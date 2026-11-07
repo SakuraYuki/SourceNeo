@@ -923,7 +923,7 @@ export default function App() {
             icon={CloudDownload}
             disabled={!repos.length || busy.size > 0 || batch?.running}
             onClick={() => void runBatch(repoRef.current, true)}
-            title="抓取全部：仅获取远程对象和远程跟踪引用"
+            title="抓取全部：获取远程分支，并按应用设置获取标签"
           />
           <button
             className="primary"

@@ -22,6 +22,8 @@ it("explains the actual reason instead of a generic attention label", () => {
     [{ kind: "diverged", ahead: 2, behind: 3 }, "分支已分叉"],
     [{ kind: "error", errorKind: "auth" }, "认证失败"],
     [{ kind: "error", errorKind: "network" }, "网络失败"],
+    [{ kind: "error", errorKind: "tagConflict" }, "标签冲突"],
+    [{ kind: "error", errorKind: "tagFetch" }, "标签获取失败"],
     [{ kind: "ahead", ahead: 2 }, "待推送 2"],
   ];
   for (const [overrides, label] of cases) {

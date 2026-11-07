@@ -12,6 +12,8 @@ import { installDomMocks } from "./test/fixtures";
 const api = vi.hoisted(() => ({
   networkSettings: vi.fn(),
   saveNetworkSettings: vi.fn(),
+  fetch: vi.fn(),
+  sync: vi.fn(),
 }));
 vi.mock("./api", () => ({ api }));
 afterEach(() => {
@@ -44,6 +46,7 @@ it("keeps invalid settings for correction and only closes after a successful sav
   expect(api.saveNetworkSettings).toHaveBeenLastCalledWith({
     proxy: "http://127.0.0.1:12345",
     bypass: ".devops.aliyuncs.com",
+    fetchTags: true,
   });
 });
 
@@ -56,12 +59,71 @@ it("prevents dismissal and duplicate writes while saving", async () => {
   const input = await screen.findByLabelText("代理地址");
   fireEvent.click(screen.getByRole("button", { name: "保存" }));
   expect((input as HTMLInputElement).disabled).toBe(true);
+  expect(
+    (screen.getByLabelText("获取远端标签") as HTMLInputElement).disabled,
+  ).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "取消" }));
   const cancel = new Event("cancel", { bubbles: true, cancelable: true });
   fireEvent(screen.getByRole("dialog"), cancel);
   expect(cancel.defaultPrevented).toBe(true);
   expect(close).not.toHaveBeenCalled();
   expect(api.saveNetworkSettings).toHaveBeenCalledOnce();
+});
+
+it("defaults the application tag policy on, saves without fetching, and reloads the disabled value", async () => {
+  installDomMocks();
+  api.networkSettings.mockResolvedValue({ proxy: "", bypass: "" });
+  api.saveNetworkSettings.mockResolvedValue(undefined);
+  const close = vi.fn();
+  const view = render(<NetworkSettingsDialog onClose={close} />);
+  const option = (await screen.findByLabelText(
+    "获取远端标签",
+  )) as HTMLInputElement;
+  expect(option.checked).toBe(true);
+  fireEvent.click(option);
+  expect(screen.getByText("有未保存的更改")).toBeTruthy();
+  expect(api.saveNetworkSettings).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(close).toHaveBeenCalledOnce());
+  expect(api.saveNetworkSettings).toHaveBeenCalledWith({
+    proxy: "",
+    bypass: "",
+    fetchTags: false,
+  });
+  expect(api.fetch).not.toHaveBeenCalled();
+  expect(api.sync).not.toHaveBeenCalled();
+  view.unmount();
+  api.networkSettings.mockResolvedValue({
+    proxy: "",
+    bypass: "",
+    fetchTags: false,
+  });
+  render(<NetworkSettingsDialog onClose={vi.fn()} />);
+  expect(
+    ((await screen.findByLabelText("获取远端标签")) as HTMLInputElement)
+      .checked,
+  ).toBe(false);
+});
+
+it("retains the chosen tag policy when saving fails", async () => {
+  installDomMocks();
+  api.networkSettings.mockResolvedValue({
+    proxy: "",
+    bypass: "",
+    fetchTags: true,
+  });
+  api.saveNetworkSettings.mockRejectedValue({ message: "配置无法保存" });
+  const close = vi.fn();
+  render(<NetworkSettingsDialog onClose={close} />);
+  const option = (await screen.findByLabelText(
+    "获取远端标签",
+  )) as HTMLInputElement;
+  fireEvent.click(option);
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await screen.findByRole("alert");
+  expect(option.checked).toBe(false);
+  expect(option.disabled).toBe(false);
+  expect(close).not.toHaveBeenCalled();
 });
 
 it("adds domain chips without submitting, deduplicates pasted domains, and removes individual rules", async () => {
@@ -91,6 +153,7 @@ it("adds domain chips without submitting, deduplicates pasted domains, and remov
     expect(api.saveNetworkSettings).toHaveBeenCalledWith({
       proxy: "http://127.0.0.1:12345",
       bypass: ".devops.aliyuncs.com,localhost",
+      fetchTags: true,
     }),
   );
 });
@@ -113,6 +176,7 @@ it("includes an unfinished domain entry when saving and offers a Codeup shortcut
     expect(api.saveNetworkSettings).toHaveBeenCalledWith({
       proxy: "http://127.0.0.1:12345",
       bypass: ".devops.aliyuncs.com,example.com",
+      fetchTags: true,
     }),
   );
 });
@@ -136,6 +200,7 @@ it("retains manual values while switching modes and clears only the proxy when s
     expect(api.saveNetworkSettings).toHaveBeenCalledWith({
       proxy: "",
       bypass: ".devops.aliyuncs.com",
+      fetchTags: true,
     }),
   );
 });

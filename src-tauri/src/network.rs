@@ -1,12 +1,29 @@
 use crate::model::*;
 use std::{fs, path::Path, process::Command};
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NetworkSettings {
     #[serde(default)]
     pub proxy: String,
     #[serde(default)]
     pub bypass: String,
+    #[serde(default = "default_fetch_tags")]
+    pub fetch_tags: bool,
+}
+
+fn default_fetch_tags() -> bool {
+    true
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            proxy: String::new(),
+            bypass: String::new(),
+            fetch_tags: true,
+        }
+    }
 }
 
 impl NetworkSettings {

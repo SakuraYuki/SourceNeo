@@ -68,6 +68,33 @@ enum Access {
     Write,
 }
 
+fn finish_remote_operation(
+    branch: Result<RepoStatus>,
+    tag_error: Option<GitError>,
+    fetch_tags: bool,
+    operation: &str,
+) -> Result<RepoStatus> {
+    if let Some(error) = tag_error {
+        let branch_message = match branch {
+            Ok(status) if operation == "抓取" || status.kind == StatusKind::Synced => {
+                format!("分支{operation}成功：{}", status.message)
+            }
+            Ok(status) => format!("分支{operation}未完成：{}", status.message),
+            Err(error) => format!("分支{operation}失败：{}", error.message),
+        };
+        return Err(GitError::new(
+            &error.kind,
+            format!("{branch_message}；{}", error.message),
+        ));
+    }
+    branch.map(|mut status| {
+        if fetch_tags {
+            status.message.push_str("；远端标签获取成功");
+        }
+        status
+    })
+}
+
 struct ActiveOperation {
     operation: String,
     stage: String,
@@ -394,7 +421,7 @@ impl Service {
             let mut s = self.raw_status(repo)?;
             if let Some(e) = self.errors.lock().unwrap().get(path) {
                 s.error_kind = Some(e.kind.clone());
-                s.message = format!("{} · 最近同步失败：{}", s.message, e.message);
+                s.message = format!("{} · 最近操作未全部完成：{}", s.message, e.message);
                 if !matches!(s.kind, StatusKind::Conflict | StatusKind::Diverged) {
                     s.kind = StatusKind::Error;
                 }
@@ -426,7 +453,8 @@ impl Service {
             self.tracked(path, "抓取", || {
                 git::check_locks(repo)?;
                 self.stage(path, "fetching");
-                git::fetch_with_network(repo, remote, &self.network_settings())?;
+                let network = self.network_settings();
+                let tag_error = git::fetch_with_network(repo, remote, &network)?;
                 self.stage(path, "checking");
                 let mut saved = self.saved.lock().unwrap();
                 let old = saved.fetched.insert(repo.common_dir.clone(), now());
@@ -440,12 +468,24 @@ impl Service {
                 }
                 drop(saved);
                 self.errors.lock().unwrap().remove(path);
-                self.raw_status(repo)
+                finish_remote_operation(
+                    self.raw_status(repo),
+                    tag_error,
+                    network.fetch_tags,
+                    "抓取",
+                )
             })
         });
         match &result {
-            Ok(_) => self.log(path, "success", "已仅获取远端；本地分支和文件保持原状"),
-            Err(e) => self.log(path, "error", format!("获取失败：{}", e.message)),
+            Ok(status) => self.log(
+                path,
+                "success",
+                format!("分支抓取成功；本地分支和文件保持原状 · {}", status.message),
+            ),
+            Err(e) => {
+                self.errors.lock().unwrap().insert(path.into(), e.clone());
+                self.log(path, "error", format!("获取未全部完成：{}", e.message));
+            }
         }
         result
     }
@@ -704,6 +744,11 @@ impl Service {
                 steps: vec!["获取远端并重新校验工作区、分支及同步策略".into()],
                 blockers: vec![],
             };
+            preview.steps.push(if self.network_settings().fetch_tags {
+                "获取远端全部标签；同名标签冲突不覆盖，分支与标签分别报告结果".into()
+            } else {
+                "不获取远端标签，保留现有本地标签".into()
+            });
             if let Err(error) = self.ensure_sync_allowed(path) {
                 preview.blockers.push(error.message);
             }
@@ -901,183 +946,201 @@ impl Service {
         .map(|oid| oid.trim().to_owned());
         self.stage(&repo.path, "fetching");
         self.log(&repo.path, "info", format!("获取远程更新 · {remote}"));
-        git::fetch_with_network(repo, Some(remote), &network)?;
+        let tag_error = git::fetch_with_network(repo, Some(remote), &network)?;
         {
             let mut saved = self.saved.lock().unwrap();
             saved.fetched.insert(repo.common_dir.clone(), now());
             self.persist(&saved)?;
         }
         self.stage(&repo.path, "checking");
-        let mut s = self.raw_status(repo)?;
-        if before.branch != s.branch || before.head != s.head || before.upstream != s.upstream {
-            return Err(GitError::new(
-                "changed",
-                "fetch 期间仓库被外部操作修改，已暂停同步",
-            ));
-        }
-        if s.operation.is_some() || !s.conflicts.is_empty() || s.kind == StatusKind::Attention {
-            self.log(&repo.path, "warning", &s.message);
-            return Ok(s);
-        }
-        if s.changed > 0 {
-            s.message = "已获取远程状态；存在未提交改动，请交给 AI 处理后再同步".into();
-            s.kind = StatusKind::Attention;
-            self.log(&repo.path, "warning", &s.message);
-            return Ok(s);
-        }
-        self.assert_unchanged(repo, &s)?;
-        let upstream_oid = git::run(path, &["rev-parse", "--verify", "@{upstream}"])?;
-        let upstream_oid = upstream_oid.trim();
-        let rebase_requested = matches!(
-            policy.rebase,
-            Rebase::Linear | Rebase::Merges | Rebase::Interactive
-        );
-        // Pull uses the old fork point only when it was removed by an upstream
-        // rewrite. Otherwise exclude the entire fetched upstream, including any
-        // local commits a colleague has already adopted. A pure remote rewind
-        // can need rebase even though its ahead/behind count has behind == 0.
-        let replay_base = match fork_point.as_deref() {
-            Some(point)
-                if rebase_requested
-                    && git::run(path, &["merge-base", "--is-ancestor", point, upstream_oid])
-                        .is_err() =>
-            {
-                point
+        let branch_result = (|| {
+            let mut s = self.raw_status(repo)?;
+            if before.branch != s.branch || before.head != s.head || before.upstream != s.upstream {
+                return Err(GitError::new(
+                    "changed",
+                    "fetch 期间仓库被外部操作修改，已暂停同步",
+                ));
             }
-            _ => upstream_oid,
-        };
-        let rewritten = replay_base != upstream_oid && policy.ff.as_deref() != Some("--ff-only");
-        if s.behind > 0 || rewritten {
-            let ff_only = policy.ff.as_deref() == Some("--ff-only")
-                || (policy.rebase == Rebase::Unset && policy.ff.is_none());
-            if ff_only && s.ahead > 0 {
-                s.message = if policy.ff.is_some() {
-                    "本地与远程已分叉；pull.ff=only 仅允许快进，同步已暂停"
-                } else {
-                    "本地与远程已分叉；尚未配置同步策略，请设置 pull.rebase 或 pull.ff 后重试"
-                }
-                .into();
+            if s.operation.is_some() || !s.conflicts.is_empty() || s.kind == StatusKind::Attention {
                 self.log(&repo.path, "warning", &s.message);
                 return Ok(s);
             }
-            if policy.rebase == Rebase::Interactive && !ff_only && s.ahead > 0 {
-                s.message =
-                    "配置要求 interactive rebase，请在终端完成交互式 rebase 后再同步".into();
+            if s.changed > 0 {
+                s.message = "已获取远程状态；存在未提交改动，请交给 AI 处理后再同步".into();
                 s.kind = StatusKind::Attention;
                 self.log(&repo.path, "warning", &s.message);
                 return Ok(s);
             }
-            let rebase =
-                matches!(policy.rebase, Rebase::Linear | Rebase::Merges) && !ff_only && s.ahead > 0;
-            // Pin the fetched commit; do not fetch again through pull, autostash,
-            // or rewrite other local branches through rebase.updateRefs.
-            let mut expected_merge_head = None;
-            self.stage(&repo.path, "integrating");
-            let result = if rebase {
-                sync_policy::protect_ignored(path, upstream_oid, replay_base)?;
-                self.assert_unchanged(repo, &s)?;
-                self.log(&repo.path, "info", "按 Git 配置执行 rebase");
-                let mut args = vec![
-                    "-c",
-                    "core.editor=false",
-                    "-c",
-                    "sequence.editor=false",
-                    "rebase",
-                    "--no-autostash",
-                    "--no-update-refs",
-                    "--no-fork-point",
-                ];
-                // With pull.rebase=true, leave rebase.rebaseMerges in control.
-                // pull.rebase=merges explicitly overrides it, just as Git does.
-                if policy.rebase == Rebase::Merges {
-                    args.push("--rebase-merges");
+            self.assert_unchanged(repo, &s)?;
+            let upstream_oid = git::run(path, &["rev-parse", "--verify", "@{upstream}"])?;
+            let upstream_oid = upstream_oid.trim();
+            let rebase_requested = matches!(
+                policy.rebase,
+                Rebase::Linear | Rebase::Merges | Rebase::Interactive
+            );
+            // Pull uses the old fork point only when it was removed by an upstream
+            // rewrite. Otherwise exclude the entire fetched upstream, including any
+            // local commits a colleague has already adopted. A pure remote rewind
+            // can need rebase even though its ahead/behind count has behind == 0.
+            let replay_base = match fork_point.as_deref() {
+                Some(point)
+                    if rebase_requested
+                        && git::run(
+                            path,
+                            &["merge-base", "--is-ancestor", point, upstream_oid],
+                        )
+                        .is_err() =>
+                {
+                    point
                 }
-                args.extend(["--onto", upstream_oid, replay_base]);
-                git::run(path, &args)
-            } else {
-                self.log(&repo.path, "info", "按 Git 配置整合远端提交");
-                let ff = if ff_only
-                    || matches!(
-                        policy.rebase,
-                        Rebase::Linear | Rebase::Merges | Rebase::Interactive
-                    ) {
-                    Some("--ff-only")
-                } else {
-                    policy.ff.as_deref()
-                };
-                let mut args = vec![
-                    "-c",
-                    "merge.autoStash=false",
-                    "merge",
-                    "--no-autostash",
-                    "--no-squash",
-                    "--no-edit",
-                    "--no-overwrite-ignore",
-                ];
-                if let Some(ff) = ff {
-                    args.push(ff);
-                    if ff == "--ff-only" || (ff == "--ff" && s.ahead == 0) {
-                        expected_merge_head = Some(upstream_oid);
-                    }
-                }
-                args.push(upstream_oid);
-                git::run(path, &args)
+                _ => upstream_oid,
             };
-            if let Err(error) = result {
-                let paused = self.raw_status(repo)?;
-                if paused.operation.is_some() || !paused.conflicts.is_empty() {
-                    self.log(
-                        &repo.path,
-                        "warning",
-                        format!("{} · {}", paused.message, error.message),
-                    );
-                    return Ok(paused);
+            let rewritten =
+                replay_base != upstream_oid && policy.ff.as_deref() != Some("--ff-only");
+            if s.behind > 0 || rewritten {
+                let ff_only = policy.ff.as_deref() == Some("--ff-only")
+                    || (policy.rebase == Rebase::Unset && policy.ff.is_none());
+                if ff_only && s.ahead > 0 {
+                    s.message = if policy.ff.is_some() {
+                        "本地与远程已分叉；pull.ff=only 仅允许快进，同步已暂停"
+                    } else {
+                        "本地与远程已分叉；尚未配置同步策略，请设置 pull.rebase 或 pull.ff 后重试"
+                    }
+                    .into();
+                    self.log(&repo.path, "warning", &s.message);
+                    return Ok(s);
                 }
-                return Err(error);
+                if policy.rebase == Rebase::Interactive && !ff_only && s.ahead > 0 {
+                    s.message =
+                        "配置要求 interactive rebase，请在终端完成交互式 rebase 后再同步".into();
+                    s.kind = StatusKind::Attention;
+                    self.log(&repo.path, "warning", &s.message);
+                    return Ok(s);
+                }
+                let rebase = matches!(policy.rebase, Rebase::Linear | Rebase::Merges)
+                    && !ff_only
+                    && s.ahead > 0;
+                // Pin the fetched commit; do not fetch again through pull, autostash,
+                // or rewrite other local branches through rebase.updateRefs.
+                let mut expected_merge_head = None;
+                self.stage(&repo.path, "integrating");
+                let result = if rebase {
+                    sync_policy::protect_ignored(path, upstream_oid, replay_base)?;
+                    self.assert_unchanged(repo, &s)?;
+                    self.log(&repo.path, "info", "按 Git 配置执行 rebase");
+                    let mut args = vec![
+                        "-c",
+                        "core.editor=false",
+                        "-c",
+                        "sequence.editor=false",
+                        "rebase",
+                        "--no-autostash",
+                        "--no-update-refs",
+                        "--no-fork-point",
+                    ];
+                    // With pull.rebase=true, leave rebase.rebaseMerges in control.
+                    // pull.rebase=merges explicitly overrides it, just as Git does.
+                    if policy.rebase == Rebase::Merges {
+                        args.push("--rebase-merges");
+                    }
+                    args.extend(["--onto", upstream_oid, replay_base]);
+                    git::run(path, &args)
+                } else {
+                    self.log(&repo.path, "info", "按 Git 配置整合远端提交");
+                    let ff = if ff_only
+                        || matches!(
+                            policy.rebase,
+                            Rebase::Linear | Rebase::Merges | Rebase::Interactive
+                        ) {
+                        Some("--ff-only")
+                    } else {
+                        policy.ff.as_deref()
+                    };
+                    let mut args = vec![
+                        "-c",
+                        "merge.autoStash=false",
+                        "merge",
+                        "--no-autostash",
+                        "--no-squash",
+                        "--no-edit",
+                        "--no-overwrite-ignore",
+                    ];
+                    if let Some(ff) = ff {
+                        args.push(ff);
+                        if ff == "--ff-only" || (ff == "--ff" && s.ahead == 0) {
+                            expected_merge_head = Some(upstream_oid);
+                        }
+                    }
+                    args.push(upstream_oid);
+                    git::run(path, &args)
+                };
+                if let Err(error) = result {
+                    let paused = self.raw_status(repo)?;
+                    if paused.operation.is_some() || !paused.conflicts.is_empty() {
+                        self.log(
+                            &repo.path,
+                            "warning",
+                            format!("{} · {}", paused.message, error.message),
+                        );
+                        return Ok(paused);
+                    }
+                    return Err(error);
+                }
+                let after = self.raw_status(repo)?;
+                if after.branch != s.branch
+                    || expected_merge_head.is_some_and(|head| after.head != head)
+                    || after.upstream != s.upstream
+                    || after.behind > 0
+                    || after.operation.is_some()
+                    || !after.conflicts.is_empty()
+                    || git::run(
+                        path,
+                        &["merge-base", "--is-ancestor", upstream_oid, &after.head],
+                    )
+                    .is_err()
+                {
+                    return Err(GitError::new(
+                        "changed",
+                        "整合后检测到外部修改或整合尚未完成，同步已暂停；请刷新后检查",
+                    ));
+                }
+                s = after;
             }
-            let after = self.raw_status(repo)?;
-            if after.branch != s.branch
-                || expected_merge_head.is_some_and(|head| after.head != head)
-                || after.upstream != s.upstream
-                || after.behind > 0
-                || after.operation.is_some()
-                || !after.conflicts.is_empty()
-                || git::run(
+            self.assert_unchanged(repo, &s)?;
+            if s.ahead > 0 {
+                // Push the inspected commit, to the tracked branch, with ordinary fast-forward checks.
+                // Ignore push.default, push refspecs, and followTags so unrelated branches are never pushed.
+                self.stage(&repo.path, "pushing");
+                self.log(&repo.path, "info", format!("正常推送 · {} 个提交", s.ahead));
+                git::run_network(
                     path,
-                    &["merge-base", "--is-ancestor", upstream_oid, &after.head],
-                )
-                .is_err()
-            {
-                return Err(GitError::new(
-                    "changed",
-                    "整合后检测到外部修改或整合尚未完成，同步已暂停；请刷新后检查",
-                ));
+                    &[
+                        "-c",
+                        "push.followTags=false",
+                        "push",
+                        "--recurse-submodules=no",
+                        "--",
+                        remote,
+                        &format!("{}:{merge}", s.head),
+                    ],
+                    &network,
+                )?;
             }
-            s = after;
+            self.raw_status(repo)
+        })();
+        let result = finish_remote_operation(branch_result, tag_error, network.fetch_tags, "同步");
+        if let Ok(status) = &result {
+            self.log(
+                &repo.path,
+                if status.kind == StatusKind::Synced {
+                    "success"
+                } else {
+                    "warning"
+                },
+                &status.message,
+            );
         }
-        self.assert_unchanged(repo, &s)?;
-        if s.ahead > 0 {
-            // Push the inspected commit, to the tracked branch, with ordinary fast-forward checks.
-            // Ignore push.default, push refspecs, and followTags so unrelated branches are never pushed.
-            self.stage(&repo.path, "pushing");
-            self.log(&repo.path, "info", format!("正常推送 · {} 个提交", s.ahead));
-            git::run_network(
-                path,
-                &[
-                    "-c",
-                    "push.followTags=false",
-                    "push",
-                    "--recurse-submodules=no",
-                    "--",
-                    remote,
-                    &format!("{}:{merge}", s.head),
-                ],
-                &network,
-            )?;
-        }
-        let s = self.raw_status(repo)?;
-        self.log(&repo.path, "success", &s.message);
-        Ok(s)
+        result
     }
     pub fn sync(&self, path: &str) -> Result<RepoStatus> {
         self.log(path, "info", "开始同步");

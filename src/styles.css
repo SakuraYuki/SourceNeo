@@ -2343,6 +2343,21 @@ button.warning:hover:not(:disabled) {
   display: grid;
   gap: 16px;
 }
+.network-tags-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  cursor: pointer;
+}
+.network-settings .network-tags-option input {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
 .network-mode {
   display: grid;
   grid-template-columns: 1fr 1fr;

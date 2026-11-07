@@ -6,6 +6,11 @@ export interface Repo {
   syncDisabled?: boolean;
 }
 export type RepoFlagsPatch = Partial<Pick<Repo, "pinned" | "syncDisabled">>;
+export interface NetworkSettings {
+  proxy: string;
+  bypass: string;
+  fetchTags: boolean;
+}
 export interface RepoGroup {
   name: string;
   paths: string[];

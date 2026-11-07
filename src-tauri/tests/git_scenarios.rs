@@ -350,6 +350,290 @@ impl Fixture {
     }
 }
 #[test]
+fn tag_fetch_gets_late_historical_and_unreachable_tags_and_preserves_dirty_files() {
+    let f = Fixture::new();
+    let base = g(&f.a, &["rev-parse", "HEAD"]);
+    let tip = commit(&f.b, "new.txt", "new branch tip");
+    g(&f.b, &["push"]);
+    // Added only after the clones already know the historical commit.
+    g(
+        &f.b,
+        &["tag", "-a", "v1.0", &base, "-m", "historical release"],
+    );
+    let orphan = g(&f.b, &["commit-tree", "HEAD^{tree}", "-m", "release only"]);
+    g(&f.b, &["tag", "release-only", &orphan]);
+    g(&f.b, &["push", "origin", "--tags"]);
+    g(&f.a, &["tag", "local-only"]);
+    g(&f.a, &["config", "remote.origin.tagOpt", "--no-tags"]);
+    g(&f.a, &["config", "fetch.pruneTags", "true"]);
+    g(&f.a, &["config", "remote.origin.pruneTags", "true"]);
+    fs::write(f.a.join("shared.txt"), "staged content").unwrap();
+    g(&f.a, &["add", "shared.txt"]);
+    fs::write(f.a.join("shared.txt"), "unstaged content").unwrap();
+    let index = fs::read(f.a.join(".git/index")).unwrap();
+    let status = g(&f.a, &["status", "--porcelain"]);
+    let result = f.service.fetch(f.a.to_str().unwrap(), None).unwrap();
+    assert!(result.message.contains("远端标签获取成功"));
+    assert_eq!(g(&f.a, &["rev-parse", "refs/remotes/origin/main"]), tip);
+    assert_eq!(g(&f.a, &["rev-parse", "v1.0^{}"]), base);
+    assert_eq!(g(&f.a, &["cat-file", "-t", "refs/tags/v1.0"]), "tag");
+    assert_eq!(g(&f.a, &["rev-parse", "refs/tags/release-only"]), orphan);
+    assert_eq!(g(&f.a, &["rev-parse", "refs/tags/local-only"]), base);
+    assert_eq!(g(&f.a, &["rev-parse", "HEAD"]), base);
+    assert_eq!(fs::read(f.a.join(".git/index")).unwrap(), index);
+    assert_eq!(g(&f.a, &["status", "--porcelain"]), status);
+    assert_eq!(
+        fs::read_to_string(f.a.join("shared.txt")).unwrap(),
+        "unstaged content"
+    );
+}
+
+#[test]
+fn tag_policy_is_global_and_takes_effect_on_next_fetch_or_sync_only() {
+    let f = Fixture::new();
+    g(&f.b, &["tag", "v1.0"]);
+    g(&f.b, &["push", "origin", "refs/tags/v1.0"]);
+    g(&f.b, &["tag", "-d", "v1.0"]);
+    for repo in [&f.a, &f.b] {
+        g(repo, &["tag", "local-only"]);
+        g(repo, &["config", "remote.origin.tagOpt", "--tags"]);
+        g(
+            repo,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/tags/*:refs/tags/*",
+            ],
+        );
+    }
+    let config = fs::read(f.root.join("config/repos.json")).unwrap();
+    let fetch_head = fs::read(f.a.join(".git/FETCH_HEAD")).ok();
+    f.service
+        .save_network_settings(sourceneo_lib::network::NetworkSettings {
+            fetch_tags: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(fs::read(f.root.join("config/repos.json")).unwrap(), config);
+    assert_eq!(fs::read(f.a.join(".git/FETCH_HEAD")).ok(), fetch_head);
+    f.service.fetch(f.a.to_str().unwrap(), None).unwrap();
+    f.sync(&f.b);
+    for repo in [&f.a, &f.b] {
+        assert_eq!(g(repo, &["tag", "--list"]), "local-only");
+    }
+    f.service.save_network_settings(Default::default()).unwrap();
+    // Saving did not fetch, even with the option enabled.
+    assert_eq!(g(&f.a, &["tag", "--list"]), "local-only");
+    f.sync(&f.a);
+    f.service.fetch(f.b.to_str().unwrap(), None).unwrap();
+    for repo in [&f.a, &f.b] {
+        assert_eq!(g(repo, &["tag", "--list"]), "local-only\nv1.0");
+    }
+}
+
+#[test]
+fn tag_conflict_keeps_all_tags_and_reports_branch_fetch_or_sync_separately() {
+    for sync in [false, true] {
+        let f = Fixture::new();
+        let base = g(&f.a, &["rev-parse", "HEAD"]);
+        g(&f.a, &["tag", "v1.0"]);
+        let tip = commit(&f.b, "new.txt", "remote release");
+        g(&f.b, &["tag", "v1.0"]);
+        g(&f.b, &["tag", "v2.0"]);
+        g(&f.b, &["push", "origin", "main", "--tags"]);
+        let path = f.a.to_str().unwrap();
+        let error = if sync {
+            f.service.sync(path)
+        } else {
+            f.service.fetch(path, None)
+        }
+        .unwrap_err();
+        assert_eq!(error.kind, "tagConflict");
+        assert!(
+            error.message.contains(if sync {
+                "分支同步成功"
+            } else {
+                "分支抓取成功"
+            }),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("标签冲突"));
+        assert!(error.message.contains("v1.0"));
+        assert_eq!(g(&f.a, &["rev-parse", "refs/tags/v1.0"]), base);
+        assert_eq!(g(&f.a, &["tag", "--list"]), "v1.0"); // atomic: v2.0 not partly added
+        assert_eq!(g(&f.a, &["rev-parse", "refs/remotes/origin/main"]), tip);
+        assert_eq!(
+            g(&f.a, &["rev-parse", "HEAD"]),
+            if sync { tip.clone() } else { base }
+        );
+        let status = f.status(&f.a);
+        assert_eq!(status.kind, StatusKind::Error);
+        assert_eq!(status.error_kind.as_deref(), Some("tagConflict"));
+        assert!(status.last_fetched.is_some());
+        assert!(status.message.contains("标签冲突"));
+        assert!(f
+            .service
+            .logs()
+            .iter()
+            .any(|l| l.level == "error" && l.message.contains("标签冲突")));
+        assert_eq!(g(&f.remote, &["rev-parse", "refs/tags/v1.0"]), tip);
+        // Only an explicit external action resolves the conflicting local tag.
+        g(&f.a, &["tag", "-d", "v1.0"]);
+        f.service.fetch(path, None).unwrap();
+        assert_eq!(g(&f.a, &["rev-parse", "refs/tags/v1.0"]), tip);
+        assert_eq!(g(&f.a, &["tag", "--list"]), "v1.0\nv2.0");
+        assert!(f.status(&f.a).error_kind.is_none());
+    }
+}
+
+#[test]
+fn tag_failure_does_not_block_branch_push_or_push_any_tags() {
+    let f = Fixture::new();
+    let base = g(&f.a, &["rev-parse", "HEAD"]);
+    g(&f.b, &["tag", "v1.0"]);
+    g(&f.b, &["push", "origin", "refs/tags/v1.0"]);
+    let tip = commit(&f.a, "local.txt", "local work");
+    g(&f.a, &["tag", "v1.0"]);
+    g(&f.a, &["tag", "-a", "private-release", "-m", "do not push"]);
+    g(&f.a, &["config", "push.followTags", "true"]);
+    g(
+        &f.a,
+        &["config", "remote.origin.push", "refs/tags/*:refs/tags/*"],
+    );
+    let error = f.service.sync(f.a.to_str().unwrap()).unwrap_err();
+    assert!(error.message.contains("分支同步成功"));
+    assert_eq!(g(&f.remote, &["rev-parse", "main"]), tip);
+    assert_eq!(g(&f.remote, &["tag", "--list"]), "v1.0");
+    assert_eq!(g(&f.remote, &["rev-parse", "refs/tags/v1.0"]), base);
+    assert_eq!(g(&f.a, &["rev-parse", "refs/tags/v1.0"]), tip);
+}
+
+#[test]
+fn tag_fetch_uses_the_selected_remote_and_keeps_tags_deleted_on_that_remote() {
+    let f = Fixture::new();
+    let other = f.root.join("other.git");
+    g(&f.root, &["init", "--bare", other.to_str().unwrap()]);
+    g(&f.b, &["tag", "second-release"]);
+    g(
+        &f.b,
+        &[
+            "push",
+            other.to_str().unwrap(),
+            "HEAD:refs/heads/main",
+            "refs/tags/second-release",
+        ],
+    );
+    g(&f.a, &["remote", "add", "second", other.to_str().unwrap()]);
+    g(&f.b, &["tag", "origin-release"]);
+    g(&f.b, &["push", "origin", "refs/tags/origin-release"]);
+    let path = f.a.to_str().unwrap();
+    f.service.fetch(path, Some("second")).unwrap();
+    assert_eq!(g(&f.a, &["tag", "--list"]), "second-release");
+    g(&other, &["tag", "-d", "second-release"]);
+    f.service.fetch(path, Some("second")).unwrap();
+    assert_eq!(g(&f.a, &["tag", "--list"]), "second-release");
+    f.sync(&f.a); // current branch uses origin, rather than the last selected remote
+    assert_eq!(
+        g(&f.a, &["tag", "--list"]),
+        "origin-release\nsecond-release"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tag_transport_failure_is_separate_and_settings_changes_do_not_affect_running_sync() {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    let tip = commit(&f.b, "new.txt", "remote work");
+    g(&f.b, &["tag", "v1.0"]);
+    g(&f.b, &["push", "origin", "main", "--tags"]);
+    let script = f.root.join("upload-pack.sh");
+    let started = f.root.join("started");
+    let release = f.root.join("release");
+    fs::write(&script, format!(
+        "#!/bin/sh\nif [ -e '{started}' ]; then echo 'fatal: connection closed during tag fetch' >&2; exit 1; fi\ntouch '{started}'\nwhile [ ! -e '{release}' ]; do sleep 0.05; done\nexec git-upload-pack \"$@\"\n",
+        started=started.display(), release=release.display()
+    )).unwrap();
+    g(
+        &f.a,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            &format!("sh '{}'", script.display()),
+        ],
+    );
+    let service = f.service.clone();
+    let path = f.a.to_str().unwrap().to_owned();
+    let task = std::thread::spawn(move || service.sync(&path));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Unblock even if the timeout fails, so a failed test cannot strand the child.
+    let did_start = started.exists();
+    f.service
+        .save_network_settings(sourceneo_lib::network::NetworkSettings {
+            fetch_tags: false,
+            ..Default::default()
+        })
+        .unwrap();
+    fs::write(release, "continue").unwrap();
+    let error = task.join().unwrap().unwrap_err();
+    assert!(did_start);
+    assert_eq!(error.kind, "tagFetch");
+    assert!(error.message.contains("分支同步成功"));
+    assert!(error.message.contains("标签获取失败"));
+    assert!(error.message.contains("connection closed"));
+    assert_eq!(g(&f.a, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(f.status(&f.a).kind, StatusKind::Error);
+    g(&f.a, &["config", "--unset", "remote.origin.uploadpack"]);
+    f.sync(&f.a); // next operation sees disabled policy, clears the old failure
+    assert_eq!(g(&f.a, &["tag", "--list"]), "");
+    assert_eq!(f.status(&f.a).kind, StatusKind::Synced);
+}
+
+#[test]
+fn tag_write_failure_keeps_branch_results_and_uncommitted_protection() {
+    for dirty in [false, true] {
+        let f = Fixture::new();
+        let base = g(&f.a, &["rev-parse", "HEAD"]);
+        let tip = commit(&f.b, "new.txt", "remote work");
+        g(&f.b, &["tag", "v1.0"]);
+        g(&f.b, &["push", "origin", "main", "--tags"]);
+        if dirty {
+            fs::write(f.a.join("shared.txt"), "precious changes").unwrap();
+        }
+        fs::create_dir_all(f.a.join(".git/refs/tags")).unwrap();
+        fs::write(f.a.join(".git/refs/tags/v1.0.lock"), "external lock").unwrap();
+        let error = f.service.sync(f.a.to_str().unwrap()).unwrap_err();
+        assert_eq!(error.kind, "tagFetch");
+        assert!(error.message.contains("标签获取失败"));
+        assert!(error.message.contains(if dirty {
+            "分支同步未完成"
+        } else {
+            "分支同步成功"
+        }));
+        assert_eq!(
+            g(&f.a, &["rev-parse", "HEAD"]),
+            if dirty { base } else { tip }
+        );
+        assert_eq!(g(&f.a, &["tag", "--list"]), "");
+        assert_eq!(
+            fs::read_to_string(f.a.join(".git/refs/tags/v1.0.lock")).unwrap(),
+            "external lock"
+        );
+        if dirty {
+            assert_eq!(
+                fs::read_to_string(f.a.join("shared.txt")).unwrap(),
+                "precious changes"
+            );
+        }
+    }
+}
+
+#[test]
 fn synced_ahead_push_behind_fast_forward() {
     let f = Fixture::new();
     assert_eq!(f.status(&f.a).kind, StatusKind::Synced);

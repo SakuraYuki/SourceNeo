@@ -19,6 +19,7 @@ import type {
   ScanResult,
   OperationProgress,
   RepoFlagsPatch,
+  NetworkSettings,
 } from "./types";
 export const desktop = isTauri();
 export const api = {
@@ -79,9 +80,8 @@ export const api = {
   remotes: (path: string) => invoke<string[]>("fetch_remotes", { path }),
   toolSettings: () =>
     invoke<{ terminal: string; editor: string }>("tool_settings"),
-  networkSettings: () =>
-    invoke<{ proxy: string; bypass: string }>("network_settings"),
-  saveNetworkSettings: (settings: { proxy: string; bypass: string }) =>
+  networkSettings: () => invoke<NetworkSettings>("network_settings"),
+  saveNetworkSettings: (settings: NetworkSettings) =>
     invoke<void>("save_network_settings", { settings }),
   saveToolSettings: (settings: { terminal: string; editor: string }) =>
     invoke<void>("save_tool_settings", { settings }),

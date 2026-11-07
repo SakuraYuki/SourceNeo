@@ -29,6 +29,13 @@ export function attention(status?: RepoStatus, failure?: string) {
       reason,
       action: `先完成或由外部 Git 工具中止 ${status.operation}，再同步；本工具不会自动中止。`,
     };
+  if (status.errorKind === "tagConflict" || status.errorKind === "tagFetch")
+    return {
+      label: status.errorKind === "tagConflict" ? "标签冲突" : "标签获取失败",
+      reason,
+      action:
+        "分支与标签结果请分别查看。核对远端与本地同名标签或网络错误，在外部 Git 工具处理后重新抓取；不会自动覆盖或删除标签。",
+    };
   if (status.kind === "error")
     return {
       label:

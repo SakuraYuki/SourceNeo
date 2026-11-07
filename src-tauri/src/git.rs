@@ -29,7 +29,9 @@ pub fn redact(input: &str) -> String {
 }
 fn classify(s: &str) -> &'static str {
     let s = s.to_lowercase();
-    if [
+    if s.contains("would clobber existing tag") {
+        "tagConflict"
+    } else if [
         "authentication",
         "permission denied",
         "could not read username",
@@ -212,6 +214,8 @@ fn run_output(
     let mut command = Command::new("git");
     if let Some(network) = network {
         network.apply(&mut command);
+        // Keep transport diagnostics (including tag rejection reasons) stable.
+        command.env("LC_ALL", "C");
     }
     command
         .arg("--no-pager")
@@ -1057,14 +1061,19 @@ mod preview_safety_tests {
 }
 
 pub fn fetch_only(repo: &Repo, selected: Option<&str>) -> Result<()> {
-    fetch_with_network(repo, selected, &crate::network::NetworkSettings::default())
+    match fetch_with_network(repo, selected, &crate::network::NetworkSettings::default())? {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
+// An outer error means branch fetching failed. An inner error means branches
+// were fetched successfully but tags were not; callers may still sync branches.
 pub fn fetch_with_network(
     repo: &Repo,
     selected: Option<&str>,
     network: &crate::network::NetworkSettings,
-) -> Result<()> {
+) -> Result<Option<GitError>> {
     let path = Path::new(&repo.path);
     let remotes = fetch_remotes(repo)?;
     let branch = run(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
@@ -1158,5 +1167,64 @@ pub fn fetch_with_network(
     ];
     args.extend(mappings.iter().map(String::as_str));
     run_network(path, &args, network)?;
-    Ok(())
+    if !network.fetch_tags {
+        return Ok(None);
+    }
+    // Explicitly request *all* tags, including tags added later to old history.
+    // Keep this separate from branch fetching: a tag rejection must not roll
+    // back branch refs or prevent branch integration/push. No force or pruning;
+    // atomic makes a conflicting tag leave all local tag refs unchanged.
+    let tags = run_network(
+        path,
+        &[
+            "-c",
+            "fetch.prune=false",
+            "-c",
+            "fetch.pruneTags=false",
+            "fetch",
+            "--atomic",
+            "--no-tags",
+            "--no-prune",
+            "--no-prune-tags",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--refmap=",
+            "--",
+            remote,
+            "refs/tags/*:refs/tags/*",
+        ],
+        network,
+    );
+    Ok(tags.err().map(|error| {
+        let conflict = error.kind == "tagConflict";
+        GitError::new(
+            if conflict { "tagConflict" } else { "tagFetch" },
+            format!(
+                "{}；本地标签未被覆盖或删除，请在外部 Git 工具中核对并处理后重试。\n{}",
+                if conflict {
+                    "标签获取失败：同名标签指向不一致（标签冲突）"
+                } else {
+                    "标签获取失败"
+                },
+                error.message
+            ),
+        )
+    }))
+}
+
+#[cfg(test)]
+mod tag_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn conflict_remains_identifiable_when_a_large_fetch_diagnostic_is_truncated() {
+        let output = format!(
+            "{}\n ! [rejected] v1.0 -> v1.0 (would clobber existing tag)",
+            "remote: release diagnostics\n".repeat(400)
+        );
+        let error = GitError::new(classify(&output), &output);
+        assert!(!error.message.contains("would clobber existing tag"));
+        assert!(error.message.contains("已截断"));
+        assert_eq!(error.kind, "tagConflict");
+    }
 }

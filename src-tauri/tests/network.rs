@@ -9,6 +9,67 @@ use std::{
 };
 
 #[test]
+fn tag_policy_defaults_on_for_new_and_legacy_users_and_saves_without_fetching() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("repositories.json");
+    let network = temp.path().join("network.json");
+    assert!(
+        Service::new(config.clone())
+            .unwrap()
+            .network_settings()
+            .fetch_tags
+    );
+    for legacy in [r#"{}"#, r#"{"proxy":"","bypass":"localhost"}"#] {
+        fs::write(&network, legacy).unwrap();
+        let service = Service::new(config.clone()).unwrap();
+        assert!(service.network_settings().fetch_tags);
+        service
+            .save_network_settings(NetworkSettings {
+                fetch_tags: false,
+                ..service.network_settings()
+            })
+            .unwrap();
+        assert!(
+            !Service::new(config.clone())
+                .unwrap()
+                .network_settings()
+                .fetch_tags
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&network).unwrap()).unwrap();
+        assert_eq!(saved["fetchTags"], false);
+        // Saving has no need for a repository and does not create its config or logs.
+        assert!(!config.exists());
+        assert!(!temp.path().join("operations.json").exists());
+        service
+            .save_network_settings(NetworkSettings::default())
+            .unwrap();
+        assert!(
+            Service::new(config.clone())
+                .unwrap()
+                .network_settings()
+                .fetch_tags
+        );
+    }
+}
+
+#[test]
+fn failed_tag_policy_save_does_not_change_in_memory_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = Service::new(temp.path().join("repositories.json")).unwrap();
+    // A directory at the target filename makes atomic replacement fail on all platforms.
+    fs::create_dir(temp.path().join("network.json")).unwrap();
+    assert!(service
+        .save_network_settings(NetworkSettings {
+            fetch_tags: false,
+            ..Default::default()
+        })
+        .is_err());
+    assert!(service.network_settings().fetch_tags);
+    assert!(temp.path().join("network.json").is_dir());
+}
+
+#[test]
 fn validates_and_persists_proxy_without_changing_repository_settings() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("repositories.json");
@@ -103,6 +164,7 @@ fn through_proxy<T>(action: impl FnOnce(NetworkSettings) -> T) -> T {
     let settings = NetworkSettings {
         proxy: format!("http://{}", listener.local_addr().unwrap()),
         bypass: ".devops.aliyuncs.com".into(),
+        ..Default::default()
     }
     .validated()
     .unwrap();
@@ -146,6 +208,7 @@ fn bypass_domains_migrate_validate_and_survive_restart() {
         .save_network_settings(NetworkSettings {
             proxy: "http://127.0.0.1:12345".into(),
             bypass: " .DEVOPS.aliyuncs.com， localhost,localhost ".into(),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(
@@ -156,7 +219,8 @@ fn bypass_domains_migrate_validate_and_survive_restart() {
         assert!(service
             .save_network_settings(NetworkSettings {
                 proxy: String::new(),
-                bypass: invalid.into()
+                bypass: invalid.into(),
+                ..Default::default()
             })
             .is_err());
     }
@@ -198,6 +262,7 @@ fn real_git_bypasses_proxy_only_for_matching_hosts() {
     let mut settings = NetworkSettings {
         proxy: format!("http://{proxy}"),
         bypass: ".other.invalid".into(),
+        ..Default::default()
     };
     let error = git::run_network(temp.path(), &["ls-remote", &url], &settings).unwrap_err();
     assert!(error.message.contains("502"), "{}", error.message);

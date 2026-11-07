@@ -10,14 +10,15 @@ import {
   RefreshCw,
   Route,
   ShieldCheck,
+  Tags,
   X,
 } from "lucide-react";
 import { api } from "./api";
 import { Dialog } from "./Dialog";
 import { IconButton } from "./IconButton";
-import { errorText } from "./types";
+import { errorText, type NetworkSettings } from "./types";
 
-type Settings = { proxy: string; bypass: string };
+type Settings = NetworkSettings;
 const domains = (value: string) => [
   ...new Set(
     value
@@ -42,8 +43,9 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
       .networkSettings()
       .then((value) => {
         if (!cancelled) {
-          setSettings(value);
-          setSaved(value);
+          const loaded = { ...value, fetchTags: value.fetchTags ?? true };
+          setSettings(loaded);
+          setSaved(loaded);
           setManual(Boolean(value.proxy));
         }
       })
@@ -58,9 +60,13 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
   const next: Settings = {
     proxy: manual ? (settings?.proxy.trim() ?? "") : "",
     bypass: domains([...hosts, draft].join(",")).join(","),
+    fetchTags: settings?.fetchTags ?? true,
   };
   const dirty =
-    saved && (next.proxy !== saved.proxy || next.bypass !== saved.bypass);
+    saved &&
+    (next.proxy !== saved.proxy ||
+      next.bypass !== saved.bypass ||
+      next.fetchTags !== saved.fetchTags);
   const addDomains = (value: string) => {
     if (!settings) return;
     setSettings({
@@ -95,7 +101,7 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
           </span>
           <div>
             <h2>网络设置</h2>
-            <p>为不同的仓库，选择合适的连接方式。</p>
+            <p>设置所有仓库的远端获取与连接方式。</p>
           </div>
           <IconButton
             label="关闭网络设置"
@@ -107,6 +113,39 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
         <div className="network-settings-body">
           {settings ? (
             <>
+              <section
+                className="network-card"
+                aria-labelledby="tags-section-title"
+              >
+                <div className="network-card-heading">
+                  <span className="network-card-icon">
+                    <Tags size={17} aria-hidden="true" />
+                  </span>
+                  <div>
+                    <h3 id="tags-section-title">远端标签</h3>
+                    <p>统一作用于所有仓库的抓取和同步</p>
+                  </div>
+                </div>
+                <label className="network-tags-option">
+                  <input
+                    type="checkbox"
+                    checked={settings.fetchTags}
+                    disabled={busy}
+                    onChange={(e) => {
+                      setSettings({ ...settings, fetchTags: e.target.checked });
+                      setError("");
+                    }}
+                  />
+                  <span>获取远端标签</span>
+                </label>
+                <p className="network-field-help">
+                  开启后获取全部标签，包括后来补推的历史版本；关闭后仅获取分支，保留本地标签。
+                  不推送、覆盖或删除标签，同名标签冲突会提示处理。
+                </p>
+                <p className="network-field-help">
+                  默认开启；保存后从下一次抓取或同步生效，保存本身不会联网。
+                </p>
+              </section>
               <div className="network-mode" role="group" aria-label="连接方式">
                 <button
                   type="button"

@@ -87,6 +87,55 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it.each([
+  ["抓取", "single"],
+  ["抓取", "selected"],
+  ["抓取", "all"],
+  ["同步", "single"],
+  ["同步", "selected"],
+  ["同步", "all"],
+] as const)(
+  "reports partial tag failure through %s %s entry",
+  async (operation, scope) => {
+    const message = `分支${operation}成功；标签获取失败：同名标签指向不一致（标签冲突）`;
+    const method = operation === "抓取" ? api.fetch : api.sync;
+    method.mockRejectedValue({ kind: "tagConflict", message });
+    render(<App />);
+    await screen.findByText("100+");
+    api.status.mockResolvedValue({
+      ...status,
+      kind: "error",
+      errorKind: "tagConflict",
+      message,
+    });
+    if (scope === "selected")
+      fireEvent.click(
+        screen.getByRole("checkbox", { name: `选择仓库 ${repo.name}` }),
+      );
+    const label =
+      scope === "single"
+        ? `${operation}此仓库`
+        : `${operation}${scope === "selected" ? "所选" : "全部"}`;
+    fireEvent.click(
+      screen.getByRole("button", { name: new RegExp(`^${label}`) }),
+    );
+    await screen.findByRole("button", {
+      name: new RegExp(`^查看仓库 ${repo.name}，.*标签冲突`),
+    });
+    expect(screen.getAllByText(message).length).toBeGreaterThan(0);
+    expect(method).toHaveBeenCalledOnce();
+    expect(operation === "抓取" ? api.sync : api.fetch).not.toHaveBeenCalled();
+    if (scope !== "single") {
+      await screen.findByText(
+        new RegExp(`批量${operation}完成 · 1/1 · 1 失败`),
+      );
+      expect(
+        screen.queryByText(new RegExp(`批量${operation}完成 · 1/1 · 1 成功`)),
+      ).toBeNull();
+    }
+  },
+);
+
 it("defaults to current history and resets pagination when toggling all branches", async () => {
   render(<App />);
   await screen.findByText("100+");
