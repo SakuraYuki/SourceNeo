@@ -1,8 +1,10 @@
+import { createPortal } from "react-dom";
 import { AcquireDialog } from "./AcquireDialog";
 import { SyncPreviewDialog } from "./SyncPreviewDialog";
-import { HistorySearchDialog } from "./HistorySearchDialog";
 import { CompareDialog } from "./CompareDialog";
 import { OperationLogs } from "./OperationLogs";
+import { WorktreePanel } from "./WorktreePanel";
+import { StashPanel } from "./StashPanel";
 import { IconButton } from "./IconButton";
 import { PopConfirm } from "./PopConfirm";
 import { useRepositoryStatus } from "./hooks/useRepositoryStatus";
@@ -12,6 +14,7 @@ import { useOperationProgress } from "./hooks/useOperationProgress";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
+  Archive,
   ArrowDown,
   ArrowUp,
   Check,
@@ -19,11 +22,13 @@ import {
   ChevronRight,
   CircleAlert,
   FolderGit2,
+  FolderTree,
   GitBranch,
   GitFork,
   GitMerge,
   History as HistoryIcon,
   LoaderCircle,
+  Monitor,
   Plus,
   RefreshCw,
   Search,
@@ -61,6 +66,8 @@ import {
   type RepoStatus,
   type RepoGroup,
   type GroupEdit,
+  type Worktree,
+  type StashEntry,
 } from "./types";
 import { RepoCheckbox, RepoGroupsDialog, MoveReposDialog } from "./RepoGroups";
 import { BatchReport, type BatchResult } from "./BatchReport";
@@ -125,6 +132,11 @@ export default function App() {
     void api
       .theme(theme)
       .catch((e) => setNotice(`窗口主题切换失败：${errorText(e)}`));
+    if (theme !== "system" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => applyTheme("system");
+    media.addEventListener?.("change", onChange);
+    return () => media.removeEventListener?.("change", onChange);
   }, [theme]);
   useEffect(() => {
     savePreference("layout", layout);
@@ -151,13 +163,31 @@ export default function App() {
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState(false);
-  const [tab, setTab] = useState<"history" | "logs">("history");
+  const [tab, setTab] = useState<"history" | "worktrees" | "stashes" | "logs">(
+    "history",
+  );
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [allBranches, setAllBranches] = useState(false);
+  const [focusSearchToken, setFocusSearchToken] = useState(0);
+  const [worktrees, setWorktrees] = useState<Worktree[]>([]);
+  const [worktreesLoading, setWorktreesLoading] = useState(false);
+  const [worktreesError, setWorktreesError] = useState("");
+  const worktreesRequest = useRef(0);
+  const [stashes, setStashes] = useState<StashEntry[]>([]);
+  const [stashesLoading, setStashesLoading] = useState(false);
+  const [stashesError, setStashesError] = useState("");
+  const stashesRequest = useRef(0);
+  const [dragState, setDragState] = useState<{
+    paths: string[];
+    label: string;
+    x: number;
+    y: number;
+    targetKey: string | null;
+  } | null>(null);
+  const suppressRepoClick = useRef(false);
   const [notice, setNotice] = useState("");
   const [acquire, setAcquire] = useState<"clone" | "scan" | null>(null);
   const [previewRepo, setPreviewRepo] = useState<Repo | null>(null);
-  const [searchRepo, setSearchRepo] = useState<Repo | null>(null);
   const [compareRepo, setCompareRepo] = useState<Repo | null>(null);
   const [adding, setAdding] = useState(false);
   const [branchRepo, setBranchRepo] = useState<Repo | null>(null);
@@ -301,6 +331,69 @@ export default function App() {
       setNotice(errorText(e));
     }
   }, []);
+  const loadWorktrees = useCallback(async (path: string) => {
+    const id = ++worktreesRequest.current;
+    if (!path || !api.worktrees) {
+      setWorktrees([]);
+      setWorktreesError("");
+      setWorktreesLoading(false);
+      return;
+    }
+    setWorktreesLoading(true);
+    setWorktreesError("");
+    try {
+      const list = await api.worktrees(path);
+      if (mounted.current && id === worktreesRequest.current) {
+        setWorktrees(Array.isArray(list) ? list : []);
+      }
+    } catch (e) {
+      if (mounted.current && id === worktreesRequest.current) {
+        setWorktreesError(errorText(e));
+      }
+    } finally {
+      if (mounted.current && id === worktreesRequest.current) {
+        setWorktreesLoading(false);
+      }
+    }
+  }, []);
+  const loadStashes = useCallback(async (path: string) => {
+    const id = ++stashesRequest.current;
+    if (!path || !api.stashes) {
+      setStashes([]);
+      setStashesError("");
+      setStashesLoading(false);
+      return;
+    }
+    setStashesLoading(true);
+    setStashesError("");
+    try {
+      const list = await api.stashes(path);
+      if (mounted.current && id === stashesRequest.current) {
+        setStashes(Array.isArray(list) ? list : []);
+      }
+    } catch (e) {
+      if (mounted.current && id === stashesRequest.current) {
+        setStashesError(errorText(e));
+      }
+    } finally {
+      if (mounted.current && id === stashesRequest.current) {
+        setStashesLoading(false);
+      }
+    }
+  }, []);
+  useEffect(() => {
+    setWorktrees([]);
+    setWorktreesError("");
+    setStashes([]);
+    setStashesError("");
+    if (selected) {
+      void loadWorktrees(selected);
+      void loadStashes(selected);
+    } else {
+      worktreesRequest.current++;
+      stashesRequest.current++;
+    }
+  }, [selected, loadWorktrees, loadStashes]);
   useEffect(() => {
     mounted.current = true;
     void reloadRepos()
@@ -510,9 +603,7 @@ export default function App() {
   }
   async function pick() {
     if (!desktop) {
-      setNotice(
-        "浏览器仅预览界面。请使用 npm run desktop 启动桌面应用来管理本地仓库。",
-      );
+      setNotice("浏览器预览模式，请在桌面端管理本地仓库。");
       return;
     }
     try {
@@ -599,26 +690,26 @@ export default function App() {
     const operating = busy.has(target.path);
     return [
       {
-        label: "抓取此仓库",
+        label: "抓取",
         icon: CloudDownload,
         disabled: operating,
         run: () => void runSync(target, true),
       },
       {
-        label: "选择获取远端…",
+        label: "选择远端抓取…",
         icon: FolderOpen,
         disabled: operating,
         run: () => void chooseFetch(target),
       },
       {
-        label: "同步此仓库",
+        label: "同步",
         icon: RefreshCw,
         disabled:
           operating || target.syncDisabled || flagsBusy.has(target.path),
         run: () => void runSync(target),
       },
       {
-        label: "同步前预览…",
+        label: "同步预览…",
         icon: ScanSearch,
         disabled: operating,
         run: () => setPreviewRepo(target),
@@ -629,9 +720,13 @@ export default function App() {
         run: () => setCompareRepo(target),
       },
       {
-        label: "搜索提交…",
+        label: "搜索提交",
         icon: Search,
-        run: () => setSearchRepo(target),
+        run: () => {
+          setSelected(target.path);
+          setTab("history");
+          setFocusSearchToken((n) => n + 1);
+        },
       },
       {
         label: "切换分支…",
@@ -640,7 +735,7 @@ export default function App() {
         run: () => setBranchRepo(target),
       },
       {
-        label: "查看未提交文件 / 处理建议",
+        label: "查看详情",
         icon: FileSearch,
         run: () => {
           setIssuesPath(target.path);
@@ -655,7 +750,7 @@ export default function App() {
         run: () => void updateRepoFlags(target, { pinned: !target.pinned }),
       },
       {
-        label: target.syncDisabled ? "允许同步" : "禁止同步（仍可抓取）",
+        label: target.syncDisabled ? "允许同步" : "禁止同步",
         icon: target.syncDisabled ? LockKeyholeOpen : LockKeyhole,
         disabled: operating || flagsBusy.has(target.path),
         run: () =>
@@ -807,6 +902,100 @@ export default function App() {
         : 180,
     ),
   );
+  function findDropGroupKey(ev: PointerEvent): string | null {
+    if (typeof document.elementsFromPoint === "function") {
+      const elements = document.elementsFromPoint(ev.clientX, ev.clientY);
+      for (const el of elements) {
+        const drop = el.closest?.("[data-drop-group]");
+        if (drop) return drop.getAttribute("data-drop-group");
+      }
+    }
+    if (ev.target instanceof Element) {
+      const drop = ev.target.closest("[data-drop-group]");
+      if (drop) return drop.getAttribute("data-drop-group");
+    }
+    return null;
+  }
+  function startRepoDrag(e: React.PointerEvent, targetRepo: Repo) {
+    if (groups.length === 0 || e.button !== 0) return;
+    const originEl = e.target as HTMLElement | null;
+    if (
+      originEl?.closest('input[type="checkbox"], .repo-row-actions, .icon-btn')
+    )
+      return;
+    const dragPaths = checked.has(targetRepo.path)
+      ? repos.filter((item) => checked.has(item.path)).map((item) => item.path)
+      : [targetRepo.path];
+    const label =
+      dragPaths.length > 1 ? `${dragPaths.length} 个仓库` : targetRepo.name;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let active = false;
+    let latestTarget: string | null = null;
+    const cleanup = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("keydown", onKeyDown);
+      document.body.classList.remove("is-dragging-repos");
+    };
+    const cancel = () => {
+      cleanup();
+      if (active) setDragState(null);
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") cancel();
+    };
+    const move = (ev: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+        active = true;
+        document.body.classList.add("is-dragging-repos");
+      }
+      latestTarget = findDropGroupKey(ev);
+      setDragState({
+        paths: dragPaths,
+        label,
+        x: ev.clientX,
+        y: ev.clientY,
+        targetKey: latestTarget,
+      });
+    };
+    const up = (ev: PointerEvent) => {
+      cleanup();
+      if (!active) return;
+      suppressRepoClick.current = true;
+      setTimeout(() => {
+        suppressRepoClick.current = false;
+      }, 0);
+      const dropKey = findDropGroupKey(ev) ?? latestTarget;
+      setDragState(null);
+      if (!dropKey) return;
+      const targetGroup =
+        dropKey === "ungrouped"
+          ? null
+          : dropKey.startsWith("group:")
+            ? dropKey.slice(6)
+            : undefined;
+      if (targetGroup === undefined) return;
+      const alreadyInTarget =
+        targetGroup === null
+          ? dragPaths.every((p) => !groupedPaths.has(p))
+          : dragPaths.every((p) =>
+              groups.find((g) => g.name === targetGroup)?.paths.includes(p),
+            );
+      if (alreadyInTarget) return;
+      void editGroups({
+        action: "move",
+        paths: dragPaths,
+        group: targetGroup,
+      }).catch((err) => setNotice(`移动分组失败：${errorText(err)}`));
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("keydown", onKeyDown);
+  }
   function drag(e: React.PointerEvent) {
     const start = isSide ? e.clientX : e.clientY,
       initial = isSide ? effectivePanelWidth : effectivePanelHeight;
@@ -865,20 +1054,33 @@ export default function App() {
           />
         </div>
         <div className="header-actions">
-          <button
-            className="icon-btn"
-            aria-label={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
-            title={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-          >
-            {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
-          </button>
+          <div className="theme-switcher" role="group" aria-label="外观主题">
+            {(
+              [
+                ["system", "跟随系统", Monitor],
+                ["light", "浅色模式", Sun],
+                ["dark", "深色模式", Moon],
+              ] as const
+            ).map(([value, label, Icon]) => (
+              <button
+                key={value}
+                type="button"
+                className={theme === value ? "active" : ""}
+                aria-label={label}
+                aria-pressed={theme === value}
+                title={label}
+                onClick={() => setTheme(value)}
+              >
+                <Icon size={14} aria-hidden="true" />
+              </button>
+            ))}
+          </div>
           <button
             className="icon-btn"
             aria-label={layout === "side" ? "切换到上下布局" : "切换到左右布局"}
             title={
               viewportWidth < 1040
-                ? "窄窗口自动使用上下布局，加宽后恢复所选布局"
+                ? "窄窗口自动切换为上下布局"
                 : layout === "side"
                   ? "切换到上下布局"
                   : "切换到左右布局"
@@ -908,12 +1110,16 @@ export default function App() {
           />
           <button
             className="icon-btn"
-            title="刷新本地状态（不会访问远程）"
+            title="刷新状态"
             aria-label="刷新本地状态"
             disabled={refreshing}
             onClick={() => {
               void refresh(true);
-              if (selected) void loadHistory(selected, limit);
+              if (selected) {
+                void loadHistory(selected, limit);
+                void loadWorktrees(selected);
+                void loadStashes(selected);
+              }
             }}
           >
             <RefreshCw size={16} className={refreshing ? "spin" : ""} />
@@ -923,7 +1129,7 @@ export default function App() {
             icon={CloudDownload}
             disabled={!repos.length || busy.size > 0 || batch?.running}
             onClick={() => void runBatch(repoRef.current, true)}
-            title="抓取全部：获取远程分支，并按应用设置获取标签"
+            title="抓取全部"
           />
           <button
             className="primary"
@@ -943,7 +1149,7 @@ export default function App() {
       {!desktop && (
         <div className="preview-banner">
           <CircleAlert size={14} />
-          当前为浏览器预览 · 本地 Git 操作请在桌面应用中使用
+          浏览器预览模式，请在桌面端管理本地仓库
         </div>
       )}
       {notice && (
@@ -1094,14 +1300,12 @@ export default function App() {
               <div className="empty-repos">
                 <FolderGit2 size={29} />
                 <div>
-                  <strong>把你的仓库放在一起</strong>
-                  <p>
-                    添加本地 Git 仓库或 worktree，一眼查看同步状态与提交历史。
-                  </p>
+                  <strong>暂无仓库</strong>
+                  <p>添加本地 Git 仓库或 worktree</p>
                 </div>
                 <button onClick={() => void pick()}>
                   <Plus size={14} />
-                  添加第一个仓库
+                  添加仓库
                 </button>
               </div>
             ) : !visible.length ? (
@@ -1122,6 +1326,12 @@ export default function App() {
                 <div
                   key={section.key}
                   role="group"
+                  className={`repo-section ${!section.automatic && dragState?.targetKey === section.key ? "is-drop-target" : ""}`}
+                  data-drop-group={
+                    !section.automatic && groups.length > 0
+                      ? section.key
+                      : undefined
+                  }
                   aria-label={
                     section.automatic ? "置顶仓库" : `仓库分组 ${section.name}`
                   }
@@ -1174,10 +1384,12 @@ export default function App() {
                       loading = busy.has(r.path),
                       kind = failed ? "error" : s?.kind;
                     const info = attention(s, failed);
+                    const isDragging = dragState?.paths.includes(r.path);
                     return (
                       <div
                         key={r.path}
-                        className={`repo-row ${r.path === selected ? "selected" : ""} ${checked.has(r.path) ? "checked" : ""} ${loading ? "operating" : ""} ${isIssue(r) ? "has-issue" : ""}`}
+                        className={`repo-row ${r.path === selected ? "selected" : ""} ${checked.has(r.path) ? "checked" : ""} ${loading ? "operating" : ""} ${isIssue(r) ? "has-issue" : ""} ${isDragging ? "is-dragging" : ""}`}
+                        onPointerDown={(e) => startRepoDrag(e, r)}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           const origin =
@@ -1207,6 +1419,10 @@ export default function App() {
                         <button
                           className="repo-select"
                           onClick={(e) => {
+                            if (suppressRepoClick.current) {
+                              e.preventDefault();
+                              return;
+                            }
                             e.currentTarget.focus();
                             setSelected(r.path);
                             if (e.shiftKey)
@@ -1321,7 +1537,7 @@ export default function App() {
                                 ? new Date(s.lastFetched * 1000).toLocaleString(
                                     "zh-CN",
                                   )
-                                : "SourceNeo 尚未成功获取远程状态；当前展示本地已有的远程引用"
+                                : "尚未抓取"
                             }
                           >
                             {time(s?.lastFetched)}
@@ -1335,9 +1551,7 @@ export default function App() {
                               loading || r.syncDisabled || flagsBusy.has(r.path)
                             }
                             title={
-                              r.syncDisabled
-                                ? "已禁止同步，仍可抓取"
-                                : `同步 ${r.name}`
+                              r.syncDisabled ? "已禁止同步" : `同步 ${r.name}`
                             }
                             onClick={() => void runSync(r)}
                           >
@@ -1431,7 +1645,7 @@ export default function App() {
                         ? new Date(status.lastFetched * 1000).toLocaleString(
                             "zh-CN",
                           )
-                        : "SourceNeo 尚未成功获取远程状态"
+                        : "尚未抓取"
                     }
                   >
                     远程：{time(status?.lastFetched)}
@@ -1442,7 +1656,7 @@ export default function App() {
             {repo && (
               <div className="detail-actions">
                 <IconButton
-                  label="抓取此仓库"
+                  label="抓取"
                   icon={CloudDownload}
                   disabled={busy.has(repo.path)}
                   onClick={() => void runSync(repo, true)}
@@ -1478,7 +1692,7 @@ export default function App() {
                 {repo.syncDisabled && (
                   <span className="sync-disabled-label">
                     <LockKeyhole size={13} />
-                    禁止同步 · 可抓取
+                    已禁止同步
                   </span>
                 )}
                 <span className="summary-icon">
@@ -1501,7 +1715,7 @@ export default function App() {
                   }}
                 >
                   <FileSearch size={13} aria-hidden="true" />
-                  {status?.changed ? "查看未提交文件" : "查看处理建议"}
+                  {status?.changed ? "未提交改动" : "查看详情"}
                 </button>
               )}
               <button
@@ -1511,11 +1725,7 @@ export default function App() {
                   repo.syncDisabled ||
                   flagsBusy.has(selected)
                 }
-                title={
-                  repo.syncDisabled
-                    ? "已禁止同步，请先在仓库菜单中允许同步"
-                    : undefined
-                }
+                title={repo.syncDisabled ? "已禁止同步" : undefined}
                 onClick={() => void runSync(repo)}
               >
                 {busy.has(selected) ? (
@@ -1523,7 +1733,7 @@ export default function App() {
                 ) : (
                   <RefreshCw size={13} />
                 )}
-                同步此仓库
+                同步
               </button>
             </div>
           )}
@@ -1542,6 +1752,28 @@ export default function App() {
               )}
             </button>
             <button
+              className={tab === "worktrees" ? "active" : ""}
+              onClick={() => {
+                setTab("worktrees");
+                if (selected) void loadWorktrees(selected);
+              }}
+            >
+              <FolderTree size={14} />
+              Worktree
+              {worktrees.length > 0 && <span>{worktrees.length}</span>}
+            </button>
+            <button
+              className={tab === "stashes" ? "active" : ""}
+              onClick={() => {
+                setTab("stashes");
+                if (selected) void loadStashes(selected);
+              }}
+            >
+              <Archive size={14} />
+              Stash
+              {stashes.length > 0 && <span>{stashes.length}</span>}
+            </button>
+            <button
               className={tab === "logs" ? "active" : ""}
               onClick={() => {
                 setTab("logs");
@@ -1558,12 +1790,6 @@ export default function App() {
             {tab === "history" && (
               <div className="history-options">
                 <IconButton
-                  label="搜索提交"
-                  icon={Search}
-                  disabled={!repo}
-                  onClick={() => repo && setSearchRepo(repo)}
-                />
-                <IconButton
                   label="比较上游"
                   icon={GitCompareArrows}
                   disabled={!repo}
@@ -1575,7 +1801,7 @@ export default function App() {
                   aria-checked={allBranches}
                   aria-label="显示全部分支"
                   disabled={!repo}
-                  title="关闭时仅显示当前 HEAD 的历史（含已合并提交）；开启后显示全部分支历史"
+                  title="显示全部分支提交"
                   onClick={() => setAllBranches((value) => !value)}
                 >
                   <span>全部分支</span>
@@ -1585,7 +1811,7 @@ export default function App() {
                   <i />
                   本地分支
                   <i className="remote" />
-                  远程分支 <span className="muted">拓扑排序</span>
+                  远程分支
                 </span>
               </div>
             )}
@@ -1594,6 +1820,8 @@ export default function App() {
             <HistoryView
               key={selected}
               repoPath={selected}
+              allBranches={allBranches}
+              focusSearchToken={focusSearchToken}
               positionKey={`${selected}:${allBranches}`}
               history={selected ? history : emptyHistory}
               loading={historyLoading}
@@ -1605,6 +1833,41 @@ export default function App() {
                 void loadHistory(selected, next);
               }}
             />
+          ) : tab === "worktrees" ? (
+            <WorktreePanel
+              repoPath={selected}
+              worktrees={worktrees}
+              loading={worktreesLoading}
+              error={worktreesError}
+              onRefresh={() => {
+                if (selected) void loadWorktrees(selected);
+              }}
+              onChanged={() => {
+                if (selected) void loadWorktrees(selected);
+                void reloadRepos();
+                void refreshLogs();
+              }}
+              onOpenTool={(path, kind) => {
+                void api
+                  .openTool(path, kind)
+                  .catch((e) => setNotice(errorText(e)));
+              }}
+              onNotice={setNotice}
+            />
+          ) : tab === "stashes" ? (
+            <StashPanel
+              repoPath={selected}
+              stashes={stashes}
+              loading={stashesLoading}
+              error={stashesError}
+              onRefresh={() => {
+                if (selected) void loadStashes(selected);
+              }}
+              onChanged={() => {
+                if (selected) void loadStashes(selected);
+                void refreshLogs();
+              }}
+            />
           ) : (
             <OperationLogs logs={logs} repos={repos} selected={selected} />
           )}
@@ -1614,14 +1877,8 @@ export default function App() {
         <span>
           <i className={`dot ${busy.size ? "attention" : "synced"}`} />
           {busy.size ? `${busy.size} 个仓库正在操作` : "就绪"}
-          <span className="footer-divider" />
-          Git CLI
         </span>
-        <span>
-          遵循 Git 同步配置 · 普通推送 · 冲突时暂停
-          <span className="footer-divider" />
-          v0.1.4
-        </span>
+        <span>v0.1.4</span>
       </footer>
       {menu && repos.some((r) => r.path === menu.repo.path) && (
         <RepoMenu
@@ -1666,12 +1923,6 @@ export default function App() {
           }}
         />
       )}
-      {searchRepo && (
-        <HistorySearchDialog
-          repo={searchRepo}
-          onClose={() => setSearchRepo(null)}
-        />
-      )}
       {compareRepo && (
         <CompareDialog
           repo={compareRepo}
@@ -1694,14 +1945,13 @@ export default function App() {
             }}
           >
             <h2>添加本地仓库</h2>
-            <p>输入仓库或 worktree 的完整路径。</p>
             <input
               autoFocus
               disabled={addSubmitting}
               aria-label="仓库完整路径"
               aria-invalid={Boolean(addError)}
               aria-describedby={addError ? "add-repo-error" : undefined}
-              placeholder="输入本地 Git 仓库目录"
+              placeholder="输入本地 Git 仓库或 worktree 路径"
               value={pathInput}
               onChange={(e) => {
                 setPathInput(e.target.value);
@@ -1735,6 +1985,14 @@ export default function App() {
           onSwitch={(reference, create) =>
             changeBranch(branchRepo, reference, create)
           }
+          onDeleted={() => {
+            if (selectedRef.current === branchRepo.path) {
+              setLimit(100);
+              void loadHistory(branchRepo.path, 100);
+            }
+            void readStatus(branchRepo);
+            void refreshLogs();
+          }}
         />
       )}
       {groupsOpen && (
@@ -1755,11 +2013,7 @@ export default function App() {
       {fetchChoice && (
         <Dialog label="选择获取远端" onClose={() => setFetchChoice(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h2>选择获取远端 · {fetchChoice.repo.name}</h2>
-            <p>
-              仅更新远程跟踪引用，不拉取或推送。无远端时请先用外部工具添加
-              remote。
-            </p>
+            <h2>选择远端 · {fetchChoice.repo.name}</h2>
             {fetchChoice.remotes.map((remote) => (
               <button
                 key={remote}
@@ -1800,7 +2054,7 @@ export default function App() {
           origin={removeOrigin}
           label="移除仓库"
           title={`移除 ${remove.name}？`}
-          description="仅从 SourceNeo 列表移除，磁盘上的仓库和所有改动都会保留。"
+          description="仅从列表移除，本地文件不受影响。"
           confirmText="从列表移除"
           busy={removeSubmitting}
           error={removeError}
@@ -1808,6 +2062,18 @@ export default function App() {
           onConfirm={() => void removeRepo(remove)}
         />
       )}
+      {dragState &&
+        createPortal(
+          <div
+            className="repo-drag-ghost"
+            style={{ left: dragState.x + 12, top: dragState.y + 12 }}
+            aria-hidden="true"
+          >
+            <FolderGit2 size={13} />
+            <span>{dragState.label}</span>
+          </div>,
+          document.body,
+        )}
     </main>
   );
 }

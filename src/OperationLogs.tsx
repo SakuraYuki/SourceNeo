@@ -60,7 +60,7 @@ export function OperationLogs({
               .exportLogs(path || null)
               .catch((e) => setError(errorText(e)));
           }}
-          title="导出 JSON：所选仓库的全部保留日志，不限搜索词"
+          title="导出所选仓库日志"
         />
       </div>
       {error && (
@@ -102,9 +102,7 @@ export function OperationLogs({
         ))}
         {!visible.length && <p className="history-empty">没有匹配的操作日志</p>}
       </div>
-      <p className="log-retention">
-        保留最近 500 条脱敏日志，重启后可查看；导出包含本地仓库路径。
-      </p>
+      <p className="log-retention">保留最近 500 条日志</p>
     </div>
   );
 }

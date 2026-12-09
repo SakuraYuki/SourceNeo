@@ -33,9 +33,9 @@ it("explains the actual reason instead of a generic attention label", () => {
   }
   expect(
     attention({ ...status, kind: "behind", behind: 2, changed: 1 }).action,
-  ).toContain("先检查并提交");
+  ).toContain("先提交本地改动");
   expect(attention(status, "找不到 Git").reason).toBe("找不到 Git");
-  expect(attention(status, "找不到 Git").action).toContain("Git 安装");
+  expect(attention(status, "找不到 Git").action).toContain("Git 环境");
 });
 
 it("distinguishes staged, unstaged, untracked, renamed and conflicted files", () => {

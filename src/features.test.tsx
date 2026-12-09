@@ -13,7 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AcquireDialog } from "./AcquireDialog";
 import { OperationLogs } from "./OperationLogs";
 import { SyncPreviewDialog } from "./SyncPreviewDialog";
-import { HistorySearchDialog } from "./HistorySearchDialog";
+import { HistoryView } from "./HistoryView";
 import { useBatchOperations } from "./hooks/useBatchOperations";
 import { useRepositoryHistory } from "./hooks/useRepositoryHistory";
 import { useRepositoryStatus } from "./hooks/useRepositoryStatus";
@@ -28,6 +28,8 @@ const api = vi.hoisted(() => ({
   pickFolder: vi.fn(),
   preview: vi.fn(),
   historyPage: vi.fn(),
+  changes: vi.fn(),
+  diff: vi.fn(),
   status: vi.fn(),
   copy: vi.fn(),
 }));
@@ -165,13 +167,13 @@ it("prevents executing a blocked preview", async () => {
   expect(sync).not.toHaveBeenCalled();
 });
 
-it("searches backend history rather than the visible commit page and continues its snapshot", async () => {
+it("searches backend history inline (including file path) and continues its snapshot", async () => {
   api.historyPage
     .mockResolvedValueOnce({
       snapshot: "fixed",
       commits: [
         {
-          hash: "abc",
+          hash: "abc1234567",
           parents: [],
           subject: "old match",
           author: "tester",
@@ -187,12 +189,36 @@ it("searches backend history rather than the visible commit page and continues i
       commits: [],
       hasMore: false,
       shallow: false,
+    })
+    .mockResolvedValueOnce({
+      snapshot: "file-snap",
+      commits: [
+        {
+          hash: "def9876543",
+          parents: [],
+          subject: "touch App.tsx",
+          author: "alice",
+          date: "2026-02-02",
+          refs: [],
+        },
+      ],
+      hasMore: false,
+      shallow: false,
     });
-  render(<HistorySearchDialog repo={repo} onClose={vi.fn()} />);
-  fireEvent.change(screen.getByLabelText("搜索提交内容"), {
-    target: { value: "old" },
-  });
-  fireEvent.click(screen.getByRole("button", { name: "搜索" }));
+  render(
+    <HistoryView
+      repoPath={repo.path}
+      allBranches={true}
+      history={makeHistory(2)}
+      loading={false}
+      error=""
+      onMore={vi.fn()}
+      onRetry={vi.fn()}
+    />,
+  );
+  const input = screen.getByLabelText("搜索提交内容");
+  fireEvent.change(input, { target: { value: "old" } });
+  fireEvent.submit(input.closest("form")!);
   await screen.findByText("old match");
   fireEvent.click(screen.getByRole("button", { name: "加载更多搜索结果" }));
   await waitFor(() =>
@@ -204,6 +230,22 @@ it("searches backend history rather than the visible commit page and continues i
       1,
     ),
   );
+
+  // Switch to file path field and search
+  fireEvent.change(input, { target: { value: "src/App.tsx" } });
+  fireEvent.click(screen.getByRole("button", { name: "文件" }));
+  await screen.findByText("touch App.tsx");
+  expect(api.historyPage).toHaveBeenLastCalledWith(
+    repo.path,
+    true,
+    { field: "file", text: "src/App.tsx" },
+    null,
+    0,
+  );
+
+  // Clear restores normal graph
+  fireEvent.click(screen.getByRole("button", { name: "清空提交搜索" }));
+  await screen.findByText("Commit 0");
 });
 
 it("stops only queued batch work and retries failures with the original Fetch mode", async () => {

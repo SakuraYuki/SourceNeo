@@ -83,6 +83,65 @@ mod desktop {
         blocking(move || s.branches(&path)).await
     }
     #[tauri::command]
+    pub async fn delete_branch(
+        state: Backend<'_>,
+        path: String,
+        name: String,
+        force: bool,
+    ) -> Result<()> {
+        let s = state.inner().clone();
+        blocking(move || s.delete_branch(&path, &name, force)).await
+    }
+    #[tauri::command]
+    pub async fn repo_worktrees(state: Backend<'_>, path: String) -> Result<Vec<Worktree>> {
+        let s = state.inner().clone();
+        blocking(move || s.repo_worktrees(&path)).await
+    }
+    #[tauri::command]
+    pub async fn remove_worktree(
+        state: Backend<'_>,
+        path: String,
+        worktree_path: String,
+        force: bool,
+    ) -> Result<()> {
+        let s = state.inner().clone();
+        blocking(move || s.remove_worktree(&path, &worktree_path, force)).await
+    }
+    #[tauri::command]
+    pub async fn repo_stashes(state: Backend<'_>, path: String) -> Result<Vec<StashEntry>> {
+        let s = state.inner().clone();
+        blocking(move || s.repo_stashes(&path)).await
+    }
+    #[tauri::command]
+    pub async fn stash_changes(
+        state: Backend<'_>,
+        path: String,
+        reference: String,
+    ) -> Result<Vec<ChangedFile>> {
+        let s = state.inner().clone();
+        blocking(move || s.stash_changes(&path, &reference)).await
+    }
+    #[tauri::command]
+    pub async fn stash_diff(
+        state: Backend<'_>,
+        path: String,
+        reference: String,
+        file: String,
+    ) -> Result<String> {
+        let s = state.inner().clone();
+        blocking(move || s.stash_diff(&path, &reference, &file)).await
+    }
+    #[tauri::command]
+    pub async fn drop_stash(
+        state: Backend<'_>,
+        path: String,
+        reference: String,
+        hash: String,
+    ) -> Result<()> {
+        let s = state.inner().clone();
+        blocking(move || s.drop_stash(&path, &reference, &hash)).await
+    }
+    #[tauri::command]
     pub async fn working_changes(state: Backend<'_>, path: String) -> Result<Vec<ChangedFile>> {
         let s = state.inner().clone();
         blocking(move || s.working_changes(&path)).await
@@ -102,6 +161,10 @@ mod desktop {
     #[tauri::command]
     pub async fn tool_settings(state: Backend<'_>) -> Result<crate::tools::ToolSettings> {
         Ok(state.tool_settings())
+    }
+    #[tauri::command]
+    pub async fn tool_suggestions() -> Result<crate::tools::ToolSuggestions> {
+        blocking(move || Ok(crate::tools::suggestions(cfg!(windows)))).await
     }
     #[tauri::command]
     pub async fn save_tool_settings(
@@ -336,6 +399,13 @@ mod desktop {
                 repo_history,
                 sync_repo,
                 repo_branches,
+                delete_branch,
+                repo_worktrees,
+                remove_worktree,
+                repo_stashes,
+                stash_changes,
+                stash_diff,
+                drop_stash,
                 working_changes,
                 working_diff,
                 fetch_remotes,
@@ -343,6 +413,7 @@ mod desktop {
                 network_settings,
                 save_network_settings,
                 tool_settings,
+                tool_suggestions,
                 save_tool_settings,
                 open_tool,
                 switch_branch,

@@ -101,7 +101,6 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
           </span>
           <div>
             <h2>网络设置</h2>
-            <p>设置所有仓库的远端获取与连接方式。</p>
           </div>
           <IconButton
             label="关闭网络设置"
@@ -123,7 +122,7 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
                   </span>
                   <div>
                     <h3 id="tags-section-title">远端标签</h3>
-                    <p>统一作用于所有仓库的抓取和同步</p>
+                    <p>抓取和同步时自动获取远端标签</p>
                   </div>
                 </div>
                 <label className="network-tags-option">
@@ -138,13 +137,6 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
                   />
                   <span>获取远端标签</span>
                 </label>
-                <p className="network-field-help">
-                  开启后获取全部标签，包括后来补推的历史版本；关闭后仅获取分支，保留本地标签。
-                  不推送、覆盖或删除标签，同名标签冲突会提示处理。
-                </p>
-                <p className="network-field-help">
-                  默认开启；保存后从下一次抓取或同步生效，保存本身不会联网。
-                </p>
               </section>
               <div className="network-mode" role="group" aria-label="连接方式">
                 <button
@@ -190,7 +182,6 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
                   </span>
                   <div>
                     <h3 id="proxy-section-title">代理连接</h3>
-                    <p>用于需要代理访问的 HTTP / HTTPS 仓库</p>
                   </div>
                   <span className="network-card-tag">
                     {manual ? "手动配置" : "沿用配置"}
@@ -208,18 +199,18 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
                     value={settings.proxy}
                     placeholder="http://127.0.0.1:12345"
                     spellCheck={false}
-                    aria-describedby="network-proxy-help"
+                    aria-describedby={manual ? "network-proxy-help" : undefined}
                     onChange={(e) => {
                       setSettings({ ...settings, proxy: e.target.value });
                       setError("");
                     }}
                   />
                 </div>
-                <p className="network-field-help" id="network-proxy-help">
-                  {manual
-                    ? "支持 HTTP、HTTPS、SOCKS5 / SOCKS5H，不填账号密码。"
-                    : "沿用 Git 配置与应用启动时的代理环境；桌面应用通常不会继承终端代理。"}
-                </p>
+                {manual && (
+                  <p className="network-field-help" id="network-proxy-help">
+                    支持 HTTP / HTTPS / SOCKS5
+                  </p>
+                )}
               </section>
               <section
                 className={"network-card" + (!manual ? " is-inactive" : "")}
@@ -290,7 +281,7 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
                 </div>
                 <div className="network-domain-hints">
                   <p className="network-field-help" id="network-bypass-help">
-                    可粘贴多个域名，用逗号或空格分隔。不填协议、端口或路径。
+                    逗号或空格分隔多个域名
                   </p>
                   {!hosts.includes(".devops.aliyuncs.com") && (
                     <button
@@ -307,17 +298,6 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
                   )}
                 </div>
               </section>
-              <div className="network-routing-note">
-                <Info size={15} aria-hidden="true" />
-                <div>
-                  <strong>
-                    {manual
-                      ? "直连规则优先，其余地址使用代理"
-                      : "当前沿用已有网络配置"}
-                  </strong>
-                  <span>适用于 抓取、同步和克隆。SSH 仓库沿用 SSH 配置。</span>
-                </div>
-              </div>
             </>
           ) : (
             !error && (
@@ -343,7 +323,7 @@ export function NetworkSettingsDialog({ onClose }: { onClose: () => void }) {
         <footer className="network-settings-footer">
           <span className="network-save-note">
             <ShieldCheck size={14} aria-hidden="true" />
-            {dirty ? "有未保存的更改" : "设置仅保存在本机"}
+            {dirty ? "有未保存的更改" : "仅保存在本机"}
           </span>
           <div>
             <button type="button" disabled={busy} onClick={onClose}>

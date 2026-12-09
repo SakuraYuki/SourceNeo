@@ -679,6 +679,231 @@ pub fn branches(repo: &Repo) -> Result<Vec<Branch>> {
         .collect())
 }
 
+pub fn delete_branch(repo: &Repo, name: &str, force: bool) -> Result<()> {
+    if name.is_empty() || name.starts_with('-') || name == "HEAD" || name.contains('\0') {
+        return Err(GitError::new("branch", "请输入有效的本地分支名称"));
+    }
+    let root = Path::new(&repo.path);
+    run(root, &["check-ref-format", &format!("refs/heads/{name}")]).map_err(|e| {
+        if e.kind == "git" {
+            GitError::new("branch", "请输入有效的本地分支名称")
+        } else {
+            e
+        }
+    })?;
+    let target = branches(repo)?
+        .into_iter()
+        .find(|branch| !branch.remote && branch.name == name)
+        .ok_or_else(|| GitError::new("branch", "本地分支不存在，请刷新分支列表"))?;
+    if target.current {
+        return Err(GitError::new("branch", "不能删除当前所在分支"));
+    }
+    let flag = if force { "-D" } else { "-d" };
+    run(root, &["branch", flag, "--", name])
+        .map(|_| ())
+        .map_err(|e| {
+            let message = e.message.to_lowercase();
+            if [
+                "used by worktree",
+                "checked out at",
+                "被工作区",
+                "被工作树",
+                "已检出",
+            ]
+            .iter()
+            .any(|s| message.contains(s))
+            {
+                GitError::new(
+                    "worktree",
+                    format!("分支 {name} 正被其他 worktree 检出，无法删除"),
+                )
+            } else if !force
+                && ["not fully merged", "没有完全合并", "未完全合并"]
+                    .iter()
+                    .any(|s| message.contains(s))
+            {
+                GitError::new(
+                    "unmerged",
+                    format!("分支 {name} 尚有未合并的提交，确认不再需要后可强制删除"),
+                )
+            } else {
+                e
+            }
+        })
+}
+
+pub(crate) fn same_worktree_path(left: &str, right: &str) -> bool {
+    fn normalize(path: &Path) -> PathBuf {
+        if let Ok(path) = dunce::canonicalize(path) {
+            return path;
+        }
+        // A removed worktree can still have an alternate spelling of its parent.
+        if let Some((parent, name)) = path.parent().zip(path.file_name()) {
+            if let Ok(parent) = dunce::canonicalize(parent) {
+                return parent.join(name);
+            }
+        }
+        path.into()
+    }
+    if left == right {
+        return true;
+    }
+    let left = normalize(Path::new(left));
+    let right = normalize(Path::new(right));
+    #[cfg(windows)]
+    return left.to_string_lossy().replace('/', "\\").to_lowercase()
+        == right.to_string_lossy().replace('/', "\\").to_lowercase();
+    #[cfg(not(windows))]
+    return left == right;
+}
+
+fn parse_worktrees(raw: &str, separator: char, current: &str) -> Result<Vec<Worktree>> {
+    let boundary = separator.to_string().repeat(2);
+    raw.split_terminator(&boundary)
+        .enumerate()
+        .map(|(index, block)| {
+            let mut fields = block.split(separator);
+            let path = fields
+                .next()
+                .and_then(|field| field.strip_prefix("worktree "))
+                .ok_or_else(|| GitError::new("parse", "worktree 列表格式无效"))?;
+            let mut worktree = Worktree {
+                path: path.into(),
+                head: String::new(),
+                branch: None,
+                detached: false,
+                bare: false,
+                main: index == 0,
+                current: same_worktree_path(path, current),
+                locked: false,
+                lock_reason: None,
+                prunable: false,
+                prune_reason: None,
+            };
+            for field in fields {
+                let (key, value) = field.split_once(' ').unwrap_or((field, ""));
+                match key {
+                    "HEAD" => worktree.head = value.into(),
+                    "branch" => {
+                        worktree.branch =
+                            Some(value.strip_prefix("refs/heads/").unwrap_or(value).into())
+                    }
+                    "detached" => worktree.detached = true,
+                    "bare" => worktree.bare = true,
+                    "locked" => {
+                        worktree.locked = true;
+                        worktree.lock_reason = (!value.is_empty()).then(|| value.into());
+                    }
+                    "prunable" => {
+                        worktree.prunable = true;
+                        worktree.prune_reason = (!value.is_empty()).then(|| value.into());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(worktree)
+        })
+        .collect()
+}
+
+fn read_worktree_metadata(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(GitError::new(
+            "io",
+            format!("无法读取 {}：{e}", path.display()),
+        )),
+    }
+}
+
+fn legacy_worktrees(repo: &Repo, raw: &str) -> Result<Vec<Worktree>> {
+    let mut worktrees = parse_worktrees(raw, '\n', &repo.path)?;
+    if worktrees.len() <= 1 {
+        return Ok(worktrees);
+    }
+    // Git 2.30 porcelain omits locked and prunable; later versions may quote the lock reason.
+    let metadata = Path::new(&repo.common_dir).join("worktrees");
+    let entries = std::fs::read_dir(metadata).map_err(|e| GitError::new("io", e.to_string()))?;
+    for entry in entries {
+        let admin = entry
+            .map_err(|e| GitError::new("io", e.to_string()))?
+            .path();
+        let Some(gitdir) = read_worktree_metadata(&admin.join("gitdir"))? else {
+            continue;
+        };
+        let gitdir = Path::new(gitdir.trim_end_matches(['\r', '\n']));
+        let Some(path) = gitdir.parent().and_then(Path::to_str) else {
+            continue;
+        };
+        if let Some(worktree) = worktrees
+            .iter_mut()
+            .find(|tree| !tree.main && same_worktree_path(&tree.path, path))
+        {
+            if let Some(reason) = read_worktree_metadata(&admin.join("locked"))? {
+                worktree.locked = true;
+                let reason = reason.trim();
+                worktree.lock_reason = (!reason.is_empty()).then(|| reason.into());
+            } else if !worktree.prunable && matches!(gitdir.try_exists(), Ok(false)) {
+                worktree.prunable = true;
+                worktree.prune_reason = Some("worktree 的 Git 管理文件已不存在".into());
+            }
+        }
+    }
+    Ok(worktrees)
+}
+
+pub fn worktrees(repo: &Repo) -> Result<Vec<Worktree>> {
+    let root = Path::new(&repo.path);
+    match run(root, &["worktree", "list", "--porcelain", "-z"]) {
+        Ok(raw) => parse_worktrees(&raw, '\0', &repo.path),
+        Err(e) if e.message.contains("z'") && e.message.contains("--porcelain") => {
+            legacy_worktrees(repo, &run(root, &["worktree", "list", "--porcelain"])?)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn remove_worktree(repo: &Repo, target: &Worktree, force: bool) -> Result<()> {
+    if target.main {
+        return Err(GitError::new("worktree", "不能删除主工作树"));
+    }
+    if target.current {
+        return Err(GitError::new("worktree", "不能删除当前正在查看的 worktree"));
+    }
+    if target.locked && !force {
+        return Err(GitError::new(
+            "locked",
+            "该 worktree 已锁定，请先解锁后再删除",
+        ));
+    }
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+        if target.locked {
+            args.push("--force");
+        }
+    }
+    // This also removes the administrative entry if its working directory vanished.
+    args.extend(["--", &target.path]);
+    run(Path::new(&repo.path), &args).map(|_| ()).map_err(|e| {
+        let message = e.message.to_lowercase();
+        if message.contains("locked working tree") || message.contains("锁定的工作树") {
+            GitError::new("locked", "该 worktree 已锁定，请先解锁后再删除")
+        } else if !force
+            && (message.contains("contains modified or untracked files")
+                || message.contains("包含修改或未跟踪的文件"))
+        {
+            GitError::new(
+                "dirty",
+                "该 worktree 存在未提交或未跟踪文件，确认后可强制删除",
+            )
+        } else {
+            e
+        }
+    })
+}
+
 pub fn working_changes(repo: &Repo) -> Result<Vec<ChangedFile>> {
     let raw = run(
         Path::new(&repo.path),
@@ -807,6 +1032,162 @@ pub(crate) fn parse_changes(raw: &str) -> Result<Vec<ChangedFile>> {
     Ok(files)
 }
 
+pub fn stashes(repo: &Repo) -> Result<Vec<StashEntry>> {
+    let raw = run(
+        Path::new(&repo.path),
+        &[
+            "stash",
+            "list",
+            "--encoding=UTF-8",
+            "--no-show-signature",
+            "--format=%gd%x00%H%x00%gs%x00%aI",
+            "-z",
+        ],
+    )?;
+    let fields: Vec<_> = raw.split_terminator('\0').collect();
+    let (entries, remainder) = fields.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(GitError::new("parse", "stash 记录不完整"));
+    }
+    Ok(entries
+        .iter()
+        .map(|[reference, hash, raw, date]| {
+            let (branch, message) = raw
+                .strip_prefix("WIP on ")
+                .or_else(|| raw.strip_prefix("On "))
+                .and_then(|text| text.split_once(':'))
+                .map_or(("", *raw), |(branch, message)| {
+                    let message = message.strip_prefix(' ').unwrap_or(message);
+                    (branch, if message.is_empty() { *raw } else { message })
+                });
+            StashEntry {
+                reference: (*reference).into(),
+                hash: (*hash).into(),
+                branch: branch.into(),
+                message: redact(message),
+                date: (*date).into(),
+            }
+        })
+        .collect())
+}
+
+fn qualified_stash_ref(reference: &str) -> Result<String> {
+    let valid = reference
+        .strip_prefix("stash@{")
+        .and_then(|s| s.strip_suffix('}'))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    if !valid {
+        return Err(GitError::new("stash", "请选择有效的 stash 编号"));
+    }
+    Ok(format!("refs/{reference}"))
+}
+
+fn stash_oid(repo: &Repo, reference: &str) -> Result<String> {
+    let raw = run(
+        Path::new(&repo.path),
+        &["rev-parse", "--verify", "--end-of-options", reference],
+    )?;
+    Ok(raw.trim().into())
+}
+
+fn stash_parents(repo: &Repo, oid: &str) -> Result<(String, Option<String>)> {
+    let raw = run(
+        Path::new(&repo.path),
+        &[
+            "show",
+            "-s",
+            "--no-notes",
+            "--no-show-signature",
+            "--format=%P",
+            oid,
+            "--",
+        ],
+    )?;
+    let mut parents = raw.split_whitespace();
+    let base = parents
+        .next()
+        .ok_or_else(|| GitError::new("stash", "stash 缺少基准提交"))?;
+    Ok((base.into(), parents.nth(1).map(String::from)))
+}
+
+fn stash_files(repo: &Repo, oid: &str) -> Result<Vec<ChangedFile>> {
+    let options = ["--name-status", "-z"];
+    let output = run(
+        Path::new(&repo.path),
+        &[
+            "stash",
+            "show",
+            "--include-untracked",
+            "--find-renames",
+            "--no-ext-diff",
+            "--no-relative",
+            "--name-status",
+            "-z",
+            oid,
+        ],
+    );
+    match output {
+        Ok(raw) => parse_changes(&raw),
+        // Older Git versions can't include untracked files in stash show.
+        // Read the same two trees directly so their files still appear.
+        Err(e) if e.kind == "git" => {
+            let (base, untracked) = stash_parents(repo, oid)?;
+            let mut files = parse_changes(&tree_diff(repo, oid, Some(&base), &options, &[])?)?;
+            if let Some(untracked) = untracked {
+                // A path removed from the index and recreated on disk can be in both trees.
+                let tracked: std::collections::HashSet<_> =
+                    files.iter().map(|file| file.path.as_str()).collect();
+                let untracked = parse_changes(&tree_diff(repo, &untracked, None, &options, &[])?)?
+                    .into_iter()
+                    .filter(|file| !tracked.contains(file.path.as_str()))
+                    .collect::<Vec<_>>();
+                files.extend(untracked);
+            }
+            Ok(files)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn stash_changes(repo: &Repo, reference: &str) -> Result<Vec<ChangedFile>> {
+    let oid = stash_oid(repo, &qualified_stash_ref(reference)?)?;
+    stash_files(repo, &oid)
+}
+
+pub fn stash_diff(repo: &Repo, reference: &str, path: &str) -> Result<String> {
+    let reference = qualified_stash_ref(reference)?;
+    if path.is_empty() || path.contains('\0') {
+        return Err(GitError::new("path", "请选择有效的 stash 文件路径"));
+    }
+    let oid = stash_oid(repo, &reference)?;
+    let files = stash_files(repo, &oid)?;
+    let file = files
+        .iter()
+        .find(|file| file.path == path)
+        .ok_or_else(|| GitError::new("path", "该文件不在此 stash 的变更列表中"))?;
+    let mut paths = vec![path];
+    paths.extend(file.old_path.as_deref());
+    let (base, untracked) = stash_parents(repo, &oid)?;
+    let options = ["--patch", "--src-prefix=a/", "--dst-prefix=b/"];
+    let mut patch = tree_diff(repo, &oid, Some(&base), &options, &paths)?;
+    // A rename can span a deletion in the tracked tree and an addition in the untracked tree.
+    if let Some(untracked) = untracked.filter(|_| patch.is_empty() || file.old_path.is_some()) {
+        patch.push_str(&tree_diff(repo, &untracked, None, &options, &[path])?);
+    }
+    Ok(limit_preview(&redact(&patch)))
+}
+
+pub fn drop_stash(repo: &Repo, reference: &str, hash: &str) -> Result<()> {
+    let reference = qualified_stash_ref(reference)?;
+    let changed = || GitError::new("stash", "Stash 列表已变化，请刷新后再删除");
+    let actual =
+        stash_oid(repo, &reference).map_err(|e| if e.kind == "git" { changed() } else { e })?;
+    if actual != hash.trim() {
+        return Err(changed());
+    }
+    run(Path::new(&repo.path), &["stash", "drop", "--", &reference]).map(|_| ())
+}
+
 pub fn file_diff(repo: &Repo, hash: &str, path: &str) -> Result<String> {
     let changes = commit_changes(repo, hash)?;
     let file = changes
@@ -921,6 +1302,10 @@ pub fn working_diff(repo: &Repo, path: &str, side: &str) -> Result<String> {
         }
         run(root, &args)?
     };
+    Ok(limit_preview(&patch))
+}
+
+fn limit_preview(patch: &str) -> String {
     let mut end = patch.len().min(256 * 1024);
     while !patch.is_char_boundary(end) {
         end -= 1;
@@ -930,11 +1315,11 @@ pub fn working_diff(repo: &Repo, path: &str, side: &str) -> Result<String> {
     if end < patch.len() || patch.lines().count() > 2000 {
         result.push_str("\n[预览已截断：最多 256 KiB / 2,000 行]");
     }
-    Ok(if result.is_empty() {
+    if result.is_empty() {
         "无文本差异（空文件、模式变化或状态已变化；请刷新）".into()
     } else {
         result
-    })
+    }
 }
 
 // Open without following links. Validate the opened Windows handle (rather than
@@ -1226,5 +1611,50 @@ mod tag_diagnostics_tests {
         assert!(!error.message.contains("would clobber existing tag"));
         assert!(error.message.contains("已截断"));
         assert_eq!(error.kind, "tagConflict");
+    }
+}
+
+#[cfg(test)]
+mod worktree_tests {
+    use super::*;
+
+    #[test]
+    fn git_230_porcelain_recovers_lock_and_missing_worktree_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let common = temp.path().join("main/.git");
+        let linked = temp.path().join("中文 linked");
+        let missing = temp.path().join("missing");
+        for (id, worktree_path) in [("linked", &linked), ("missing", &missing)] {
+            let admin = common.join("worktrees").join(id);
+            std::fs::create_dir_all(&admin).unwrap();
+            let gitdir = worktree_path.join(".git");
+            std::fs::write(admin.join("gitdir"), format!("{}\n", gitdir.display())).unwrap();
+            if id == "linked" {
+                std::fs::create_dir_all(worktree_path).unwrap();
+                std::fs::write(&gitdir, "").unwrap();
+                std::fs::write(admin.join("locked"), "中文 锁定原因\n下一行\n").unwrap();
+            }
+        }
+        let repo = Repo {
+            path: linked.to_string_lossy().into_owned(),
+            name: "linked".into(),
+            common_dir: common.to_string_lossy().into_owned(),
+            pinned: false,
+            sync_disabled: false,
+        };
+        let raw = format!(
+            "worktree {}\nHEAD abc\nbranch refs/heads/main\n\nworktree {}\nHEAD abc\nbranch refs/heads/linked\n\nworktree {}\nHEAD abc\ndetached\n\n",
+            common.parent().unwrap().display(),
+            linked.display(),
+            missing.display()
+        );
+        let trees = legacy_worktrees(&repo, &raw).unwrap();
+        assert!(trees[0].main);
+        assert!(trees[1].current && trees[1].locked && !trees[1].prunable);
+        assert_eq!(
+            trees[1].lock_reason.as_deref(),
+            Some("中文 锁定原因\n下一行")
+        );
+        assert!(trees[2].detached && trees[2].prunable && trees[2].prune_reason.is_some());
     }
 }

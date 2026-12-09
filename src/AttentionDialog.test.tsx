@@ -36,7 +36,7 @@ it("shows why each repository needs attention, its next step and actual file nam
     />,
   );
   expect(screen.getByText("2 项未提交")).toBeTruthy();
-  expect(screen.getByText(/下一步：.*查看下面的文件清单/)).toBeTruthy();
+  expect(screen.getByText(/下一步：.*查看下方改动文件/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "查看 2 个未提交文件" }));
   await screen.findByText("notes.txt");
   expect(screen.getByText("已暂存 / 未暂存")).toBeTruthy();

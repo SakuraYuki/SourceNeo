@@ -23,14 +23,24 @@ const api = vi.hoisted(() => ({
   remove: vi.fn(),
   status: vi.fn(),
   history: vi.fn(),
+  historyPage: vi.fn(),
   sync: vi.fn(),
   fetch: vi.fn(),
   remotes: vi.fn(),
   openTool: vi.fn(),
   toolSettings: vi.fn(),
+  toolSuggestions: vi.fn(),
+  pickTool: vi.fn(),
   saveToolSettings: vi.fn(),
   branches: vi.fn(),
+  deleteBranch: vi.fn(),
   switchBranch: vi.fn(),
+  worktrees: vi.fn(),
+  removeWorktree: vi.fn(),
+  stashes: vi.fn(),
+  stashChanges: vi.fn(),
+  stashDiff: vi.fn(),
+  dropStash: vi.fn(),
   workingChanges: vi.fn(),
   logs: vi.fn(),
   diagnostic: vi.fn(),
@@ -73,6 +83,9 @@ beforeEach(() => {
     blockers: [],
   });
   api.logs.mockResolvedValue([]);
+  api.worktrees.mockResolvedValue([]);
+  api.stashes.mockResolvedValue([]);
+  api.toolSuggestions.mockResolvedValue({ terminals: [], editors: [] });
   api.branches.mockResolvedValue([
     {
       reference: "refs/heads/feature",
@@ -114,10 +127,12 @@ it.each([
       );
     const label =
       scope === "single"
-        ? `${operation}此仓库`
+        ? operation
         : `${operation}${scope === "selected" ? "所选" : "全部"}`;
     fireEvent.click(
-      screen.getByRole("button", { name: new RegExp(`^${label}`) }),
+      screen.getByRole("button", {
+        name: scope === "single" ? label : new RegExp(`^${label}`),
+      }),
     );
     await screen.findByRole("button", {
       name: new RegExp(`^查看仓库 ${repo.name}，.*标签冲突`),
@@ -188,7 +203,7 @@ it("uses the latest scope for retry and a sync started before toggling", async (
   api.sync.mockReturnValueOnce(pending.promise);
   render(<App />);
   await screen.findByText("100+");
-  fireEvent.click(screen.getByRole("button", { name: "同步此仓库" }));
+  fireEvent.click(screen.getByRole("button", { name: "同步" }));
   api.history.mockRejectedValueOnce({ message: "新范围读取失败" });
   fireEvent.click(screen.getByRole("switch", { name: "显示全部分支" }));
   await screen.findByText("新范围读取失败");
@@ -335,7 +350,7 @@ describe("repository groups and bulk actions", () => {
       ).disabled,
     ).toBe(true);
     expect(
-      (screen.getByRole("button", { name: "同步此仓库" }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: "同步" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
     fireEvent.click(
@@ -344,7 +359,7 @@ describe("repository groups and bulk actions", () => {
     expect(
       (
         screen.getByRole("menuitem", {
-          name: "同步此仓库",
+          name: "同步",
         }) as HTMLButtonElement
       ).disabled,
     ).toBe(true);
@@ -374,12 +389,12 @@ describe("repository groups and bulk actions", () => {
       expect(
         (
           screen.getByRole("button", {
-            name: "同步此仓库",
+            name: "同步",
           }) as HTMLButtonElement
         ).disabled,
       ).toBe(false),
     );
-    fireEvent.click(screen.getByRole("button", { name: "同步此仓库" }));
+    fireEvent.click(screen.getByRole("button", { name: "同步" }));
     await waitFor(() => expect(api.sync).toHaveBeenLastCalledWith(repo.path));
   });
 
@@ -388,16 +403,16 @@ describe("repository groups and bulk actions", () => {
     render(<App />);
     await screen.findByText("100+");
     api.updateRepoFlags.mockRejectedValueOnce(new Error("磁盘已满"));
-    menuAction("禁止同步（仍可抓取）");
+    menuAction("禁止同步");
     await screen.findByText(/保存仓库标记失败：磁盘已满/);
     expect(
-      (screen.getByRole("button", { name: "同步此仓库" }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: "同步" }) as HTMLButtonElement)
         .disabled,
     ).toBe(false);
-    menuAction("禁止同步（仍可抓取）");
-    await screen.findByText("禁止同步 · 可抓取");
+    menuAction("禁止同步");
+    await screen.findByText("已禁止同步");
     expect(
-      (screen.getByRole("button", { name: "同步此仓库" }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: "同步" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
     expect(api.updateRepoFlags).toHaveBeenLastCalledWith(repo.path, {
@@ -411,15 +426,15 @@ describe("repository groups and bulk actions", () => {
     await screen.findByText("100+");
     const pending = deferred<Repo>();
     api.updateRepoFlags.mockReturnValueOnce(pending.promise);
-    menuAction("禁止同步（仍可抓取）");
+    menuAction("禁止同步");
     fireEvent.click(screen.getByRole("button", { name: /^同步全部/ }));
     await screen.findByText(/批量同步完成 · 1\/1 · 1 跳过/);
     expect(screen.getByText(/仓库标记正在保存/)).toBeTruthy();
     expect(api.sync).not.toHaveBeenCalled();
     await act(async () => pending.resolve({ ...repo, syncDisabled: true }));
-    await screen.findByText("禁止同步 · 可抓取");
+    await screen.findByText("已禁止同步");
     expect(
-      (screen.getByRole("button", { name: "同步此仓库" }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: "同步" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
   });
@@ -782,7 +797,7 @@ describe("repository dialogs", () => {
     render(<App />);
     await screen.findByText("100+");
     api.history.mockClear();
-    menuAction("抓取此仓库", linked.name);
+    menuAction("抓取", linked.name);
     await waitFor(() =>
       expect(api.history).toHaveBeenCalledWith(repo.path, 100, false),
     );
@@ -804,7 +819,7 @@ describe("repository dialogs", () => {
     );
     render(<App />);
     await screen.findByText("100+");
-    menuAction("选择获取远端…");
+    menuAction("选择远端抓取…");
     fireEvent.click(screen.getByRole("button", { name: /查看仓库 other/ }));
     await act(async () => finish(["origin"]));
     expect(screen.queryByRole("dialog", { name: "选择获取远端" })).toBeNull();
@@ -833,7 +848,7 @@ describe("repository dialogs", () => {
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     expect(document.activeElement).toBe(row);
     fireEvent.contextMenu(row, { clientX: 500, clientY: 250 });
-    fireEvent.click(screen.getByRole("menuitem", { name: "选择获取远端…" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "选择远端抓取…" }));
     fireEvent.click(await screen.findByRole("button", { name: "backup" }));
     await waitFor(() =>
       expect(api.fetch).toHaveBeenCalledWith(other.path, "backup"),
@@ -846,7 +861,7 @@ describe("repository dialogs", () => {
     render(<App />);
     await screen.findByText("100+");
     expect(screen.queryByRole("button", { name: "在编辑器打开" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "抓取此仓库" }));
+    fireEvent.click(screen.getByRole("button", { name: "抓取" }));
     fireEvent.click(screen.getByRole("button", { name: "当前仓库更多操作" }));
     const trigger = screen.getByRole("button", { name: "当前仓库更多操作" });
     fireEvent.pointerDown(trigger);
@@ -856,7 +871,7 @@ describe("repository dialogs", () => {
     expect(
       (
         screen.getByRole("menuitem", {
-          name: "同步此仓库",
+          name: "同步",
         }) as HTMLButtonElement
       ).disabled,
     ).toBe(true);
@@ -905,7 +920,7 @@ describe("repository dialogs", () => {
       .mockResolvedValueOnce(undefined);
     render(<App />);
     await screen.findByText("100+");
-    menuAction("选择获取远端…");
+    menuAction("选择远端抓取…");
     fireEvent.click(await screen.findByRole("button", { name: "backup" }));
     await waitFor(() =>
       expect(api.fetch).toHaveBeenCalledWith(repo.path, "backup"),
@@ -968,7 +983,7 @@ describe("repository dialogs", () => {
       screen.getByRole("button", { name: "查看 1 个需关注仓库" }),
     );
     const dialog = screen.getByRole("dialog", { name: "需关注详情" });
-    expect(within(dialog).getByText(/有 18 个文件存在未提交改动/)).toBeTruthy();
+    expect(within(dialog).getByText(/18 个文件有未提交改动/)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: "定位仓库" }));
     expect(screen.queryByRole("dialog", { name: "需关注详情" })).toBeNull();
     expect(screen.getByRole("textbox", { name: "搜索仓库" })).toHaveProperty(
@@ -988,9 +1003,9 @@ describe("repository dialogs", () => {
     ]);
     render(<App />);
     const action = await screen.findByRole("button", {
-      name: "查看未提交文件",
+      name: "未提交改动",
     });
-    expect(action.textContent).toContain("查看未提交文件");
+    expect(action.textContent).toContain("未提交改动");
     fireEvent.click(action);
     await screen.findByText("src/changed.ts");
     expect(screen.getByText("未暂存")).toBeTruthy();
@@ -1063,7 +1078,7 @@ describe("repository dialogs", () => {
     api.list.mockResolvedValueOnce([]);
     fireEvent.click(screen.getByRole("button", { name: "从列表移除" }));
     await waitFor(() => expect(document.querySelector("dialog")).toBeNull());
-    expect(screen.getByText("把你的仓库放在一起")).toBeTruthy();
+    expect(screen.getByText("暂无仓库")).toBeTruthy();
   });
 });
 
@@ -1080,7 +1095,7 @@ it.each(["success", "failure"])(
     }
     if (result === "failure")
       api.sync.mockRejectedValueOnce({ message: "测试同步失败" });
-    fireEvent.click(screen.getByRole("button", { name: "同步此仓库" }));
+    fireEvent.click(screen.getByRole("button", { name: "同步" }));
     await screen.findByText("100+");
     fireEvent.click(
       screen.getByRole("button", { name: "加载更早的 100 条提交" }),
@@ -1097,7 +1112,7 @@ async function removeFinalRepo() {
   api.remove.mockResolvedValueOnce(undefined);
   api.list.mockResolvedValueOnce([]);
   fireEvent.click(screen.getByRole("button", { name: "从列表移除" }));
-  await screen.findByText("把你的仓库放在一起");
+  await screen.findByText("暂无仓库");
 }
 
 it("clears history errors after removing the final repository", async () => {
@@ -1218,7 +1233,7 @@ it.each(["flags-first", "list-first"])(
     fireEvent.click(
       screen.getByRole("button", { name: /^查看仓库 removed，/ }),
     );
-    menuAction("禁止同步（仍可抓取）");
+    menuAction("禁止同步");
     api.list.mockReturnValueOnce(list.promise);
     removeFromMenu(removed.name);
     const dialog = screen.getByRole("dialog", { name: "移除仓库" });
@@ -1236,9 +1251,9 @@ it.each(["flags-first", "list-first"])(
       screen.queryByRole("button", { name: /^查看仓库 removed，/ }),
     ).toBeNull();
     expect(screen.getByText("多选仓库")).toBeTruthy();
-    expect(screen.getByText("禁止同步 · 可抓取")).toBeTruthy();
+    expect(screen.getByText("已禁止同步")).toBeTruthy();
     expect(
-      (screen.getByRole("button", { name: "同步此仓库" }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: "同步" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: /^同步全部/ }));
@@ -1491,3 +1506,173 @@ it.each(["manual", "picker"])(
     await waitFor(() => expect(api.add).toHaveBeenCalledWith(path));
   },
 );
+
+describe("vNext UX upgrades", () => {
+  it("switches between system, light, and dark themes and reacts to OS preference changes", async () => {
+    let dark = false;
+    const listeners = new Set<() => void>();
+    vi.stubGlobal("matchMedia", () => ({
+      get matches() {
+        return dark;
+      },
+      addEventListener: (_: string, fn: () => void) => listeners.add(fn),
+      removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
+    }));
+    render(<App />);
+    await screen.findByText("100+");
+
+    fireEvent.click(screen.getByRole("button", { name: "跟随系统" }));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(api.theme).toHaveBeenLastCalledWith("system");
+
+    dark = true;
+    act(() => {
+      listeners.forEach((fn) => fn());
+    });
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    fireEvent.click(screen.getByRole("button", { name: "深色模式" }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(api.theme).toHaveBeenLastCalledWith("dark");
+
+    fireEvent.click(screen.getByRole("button", { name: "浅色模式" }));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(api.theme).toHaveBeenLastCalledWith("light");
+  });
+
+  it("supports dragging single and multi-selected repositories to groups and ungrouped", async () => {
+    const second: Repo = {
+      ...repo,
+      path: "/test/second",
+      name: "second-repo",
+      commonDir: "/test/second/.git",
+    };
+    api.list.mockResolvedValue([repo, second]);
+    api.groups.mockResolvedValue([{ name: "Work", paths: [] }]);
+    api.editGroups
+      .mockResolvedValueOnce([{ name: "Work", paths: [repo.path] }])
+      .mockResolvedValueOnce([
+        { name: "Work", paths: [repo.path, second.path] },
+      ])
+      .mockResolvedValueOnce([{ name: "Work", paths: [] }]);
+
+    render(<App />);
+    await screen.findByText("100+");
+
+    // Single repo drag to "Work" group
+    const repoRow = screen
+      .getByRole("button", { name: /查看仓库 test-repo/ })
+      .closest(".repo-row")!;
+    const workGroup = screen.getByRole("group", { name: "仓库分组 Work" });
+    fireEvent.pointerDown(repoRow, { button: 0, clientX: 10, clientY: 10 });
+    fireEvent.pointerMove(workGroup, { clientX: 20, clientY: 30 });
+    expect(document.querySelector(".repo-drag-ghost")?.textContent).toContain(
+      "test-repo",
+    );
+    fireEvent.pointerUp(workGroup, { clientX: 20, clientY: 30 });
+
+    await waitFor(() =>
+      expect(api.editGroups).toHaveBeenCalledWith({
+        action: "move",
+        paths: [repo.path],
+        group: "Work",
+      }),
+    );
+
+    // Multi-select drag to "Work"
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: "选择仓库 test-repo" }),
+    );
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: "选择仓库 second-repo" }),
+    );
+    const secondRow = screen
+      .getByRole("button", { name: /查看仓库 second-repo/ })
+      .closest(".repo-row")!;
+    fireEvent.pointerDown(secondRow, { button: 0, clientX: 10, clientY: 10 });
+    fireEvent.pointerMove(workGroup, { clientX: 25, clientY: 35 });
+    expect(document.querySelector(".repo-drag-ghost")?.textContent).toContain(
+      "2 个仓库",
+    );
+    fireEvent.pointerUp(workGroup, { clientX: 25, clientY: 35 });
+    await waitFor(() =>
+      expect(api.editGroups).toHaveBeenLastCalledWith({
+        action: "move",
+        paths: [repo.path, second.path],
+        group: "Work",
+      }),
+    );
+
+    // Drag back to "未分组"
+    const ungrouped = screen.getByRole("group", { name: "仓库分组 未分组" });
+    const movedRow = screen
+      .getByRole("button", { name: /查看仓库 test-repo/ })
+      .closest(".repo-row")!;
+    fireEvent.pointerDown(movedRow, { button: 0, clientX: 10, clientY: 10 });
+    fireEvent.pointerMove(ungrouped, { clientX: 30, clientY: 60 });
+    fireEvent.pointerUp(ungrouped, { clientX: 30, clientY: 60 });
+    await waitFor(() =>
+      expect(api.editGroups).toHaveBeenLastCalledWith({
+        action: "move",
+        paths: [repo.path, second.path],
+        group: null,
+      }),
+    );
+  });
+
+  it("shows Worktree and Stash tabs with counts and focuses inline search from menu", async () => {
+    api.worktrees.mockResolvedValue([
+      {
+        path: repo.path,
+        head: "1111111",
+        branch: "main",
+        detached: false,
+        bare: false,
+        main: true,
+        current: true,
+        locked: false,
+        lockReason: null,
+        prunable: false,
+        pruneReason: null,
+      },
+      {
+        path: "/test/wt-extra",
+        head: "2222222",
+        branch: "feat",
+        detached: false,
+        bare: false,
+        main: false,
+        current: false,
+        locked: false,
+        lockReason: null,
+        prunable: false,
+        pruneReason: null,
+      },
+    ]);
+    api.stashes.mockResolvedValue([
+      {
+        reference: "stash@{0}",
+        hash: "aaaa1111",
+        branch: "main",
+        message: "WIP stash item",
+        date: "2026-10-20T10:00:00Z",
+      },
+    ]);
+
+    render(<App />);
+    await screen.findByText("100+");
+
+    const wtTab = await screen.findByRole("button", { name: /Worktree\s*2/ });
+    const stashTab = await screen.findByRole("button", { name: /Stash\s*1/ });
+
+    fireEvent.click(wtTab);
+    await screen.findByText("wt-extra");
+
+    fireEvent.click(stashTab);
+    await screen.findByText("WIP stash item");
+
+    menuAction("搜索提交");
+    const searchInput = await screen.findByLabelText("搜索提交内容");
+    expect(document.activeElement).toBe(searchInput);
+  });
+});

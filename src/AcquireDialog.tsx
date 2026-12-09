@@ -112,40 +112,29 @@ export function AcquireDialog({
         }}
       >
         <h2>{title}</h2>
-        {mode === "clone" ? (
-          <>
-            <p>
-              支持 HTTPS 和 SSH。认证使用本机 Git 凭据助手或 SSH
-              agent；请勿在地址中填写令牌。
-            </p>
-            <label>
-              远程地址
-              <input
-                autoFocus
-                aria-label="远程仓库地址"
-                placeholder="https://host/owner/repository.git"
-                value={url}
-                disabled={busy}
-                onChange={(e) => {
-                  setUrl(e.target.value);
-                  if (!nameEdited.current) {
-                    const suggestion =
-                      e.target.value
-                        .trim()
-                        .split(/[/:]/)
-                        .at(-1)
-                        ?.replace(/\.git$/, "") ?? "";
-                    if (/^[\w.-]+$/.test(suggestion)) setName(suggestion);
-                  }
-                }}
-              />
-            </label>
-          </>
-        ) : (
-          <p>
-            查找本地仓库与
-            worktree，勾选后导入。跳过依赖目录和目录链接；找到仓库后不继续深入其内部。
-          </p>
+        {mode === "clone" && (
+          <label>
+            远程地址
+            <input
+              autoFocus
+              aria-label="远程仓库地址"
+              placeholder="https:// 或 git@..."
+              value={url}
+              disabled={busy}
+              onChange={(e) => {
+                setUrl(e.target.value);
+                if (!nameEdited.current) {
+                  const suggestion =
+                    e.target.value
+                      .trim()
+                      .split(/[/:]/)
+                      .at(-1)
+                      ?.replace(/\.git$/, "") ?? "";
+                  if (/^[\w.-]+$/.test(suggestion)) setName(suggestion);
+                }
+              }}
+            />
+          </label>
         )}
         <label>
           {mode === "clone" ? "保存到父目录" : "扫描父目录"}
@@ -203,11 +192,7 @@ export function AcquireDialog({
           </label>
         )}
         {busy && (
-          <p role="status">
-            {mode === "clone"
-              ? "正在克隆并加入列表，大型仓库可能需要数分钟。取消后保留目标目录，不自动删除。"
-              : "正在处理，请稍候…"}
-          </p>
+          <p role="status">{mode === "clone" ? "正在克隆…" : "正在处理…"}</p>
         )}
         {error && (
           <p className="error-text" role="alert">
@@ -314,8 +299,8 @@ export function AcquireDialog({
         <PopConfirm
           origin={cancelOrigin}
           label="取消克隆确认"
-          title="停止克隆此仓库？"
-          description="本次克隆进程将终止，已下载的目标目录会保留，不会自动删除。"
+          title="停止克隆？"
+          description="将终止当前克隆，已下载的目录会保留。"
           confirmText="取消克隆"
           tone="warning"
           onClose={() => setCancelOrigin(null)}

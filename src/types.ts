@@ -98,9 +98,17 @@ export function errorText(e: unknown): string {
     ? String(e.message)
     : String(e);
 }
+export function errorKind(e: unknown): string | null {
+  return typeof e === "object" &&
+    e !== null &&
+    "kind" in e &&
+    typeof e.kind === "string"
+    ? e.kind
+    : null;
+}
 
 export interface HistoryQuery {
-  field: "message" | "author" | "sha";
+  field: "message" | "author" | "sha" | "file";
   text: string;
 }
 export interface HistoryPage extends History {
@@ -132,4 +140,34 @@ export interface ScanResult {
   repos: Repo[];
   warnings: string[];
   truncated: boolean;
+}
+export interface Worktree {
+  path: string;
+  head: string;
+  branch: string | null;
+  detached: boolean;
+  bare: boolean;
+  main: boolean;
+  current: boolean;
+  locked: boolean;
+  lockReason: string | null;
+  prunable: boolean;
+  pruneReason: string | null;
+}
+export interface StashEntry {
+  reference: string;
+  hash: string;
+  branch: string;
+  message: string;
+  date: string;
+}
+export interface ToolCandidate {
+  name: string;
+  path: string;
+  installed: boolean;
+  isDefault: boolean;
+}
+export interface ToolSuggestions {
+  terminals: ToolCandidate[];
+  editors: ToolCandidate[];
 }

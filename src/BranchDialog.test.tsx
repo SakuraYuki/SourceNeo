@@ -6,12 +6,14 @@ import {
   fireEvent,
   render,
   screen,
+  within,
 } from "@testing-library/react";
 import { BranchDialog } from "./BranchDialog";
 import { installDomMocks, repo } from "./test/fixtures";
 
 const branches = vi.hoisted(() => vi.fn());
-vi.mock("./api", () => ({ api: { branches } }));
+const deleteBranch = vi.hoisted(() => vi.fn());
+vi.mock("./api", () => ({ api: { branches, deleteBranch } }));
 beforeEach(() => {
   vi.resetAllMocks();
   installDomMocks();
@@ -44,6 +46,9 @@ it("lists local and remote branches and keeps switch errors in the dialog for re
   render(<BranchDialog repo={repo} onClose={onClose} onSwitch={onSwitch} />);
   const current = await screen.findByRole("button", { name: "main 当前" });
   expect((current as HTMLButtonElement).disabled).toBe(true);
+  expect(
+    screen.queryByRole("button", { name: "删除本地分支 main" }),
+  ).toBeNull();
   fireEvent.click(
     screen.getByRole("button", { name: "origin/feature 创建并切换" }),
   );
@@ -154,4 +159,111 @@ it("does not close a reopened dialog when an earlier switch finishes", async () 
   await act(async () => finish());
   expect(onClose).not.toHaveBeenCalled();
   expect(screen.getByRole("dialog", { name: "切换分支" })).toBeTruthy();
+});
+
+it("deletes a merged local branch after confirmation and notifies parent", async () => {
+  branches
+    .mockResolvedValueOnce([
+      {
+        reference: "refs/heads/main",
+        name: "main",
+        remote: false,
+        current: true,
+      },
+      {
+        reference: "refs/heads/done",
+        name: "done",
+        remote: false,
+        current: false,
+      },
+    ])
+    .mockResolvedValueOnce([
+      {
+        reference: "refs/heads/main",
+        name: "main",
+        remote: false,
+        current: true,
+      },
+    ]);
+  deleteBranch.mockResolvedValueOnce(undefined);
+  const onDeleted = vi.fn();
+  render(
+    <BranchDialog
+      repo={repo}
+      onClose={vi.fn()}
+      onSwitch={vi.fn()}
+      onDeleted={onDeleted}
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "删除本地分支 done" }),
+  );
+  const confirmDialog = screen.getByRole("dialog", {
+    name: "删除本地分支确认",
+  });
+  fireEvent.click(within(confirmDialog).getByRole("button", { name: "删除" }));
+  await vi.waitFor(() =>
+    expect(deleteBranch).toHaveBeenCalledWith(repo.path, "done", false),
+  );
+  await vi.waitFor(() => {
+    expect(onDeleted).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: "done 切换" })).toBeNull();
+  });
+});
+
+it("offers force delete when safe deletion reports unmerged commits", async () => {
+  branches
+    .mockResolvedValueOnce([
+      {
+        reference: "refs/heads/main",
+        name: "main",
+        remote: false,
+        current: true,
+      },
+      {
+        reference: "refs/heads/wip",
+        name: "wip",
+        remote: false,
+        current: false,
+      },
+    ])
+    .mockResolvedValueOnce([
+      {
+        reference: "refs/heads/main",
+        name: "main",
+        remote: false,
+        current: true,
+      },
+    ]);
+  deleteBranch
+    .mockRejectedValueOnce({
+      kind: "unmerged",
+      message: "分支 wip 尚未合并到当前分支",
+    })
+    .mockResolvedValueOnce(undefined);
+  const onDeleted = vi.fn();
+  render(
+    <BranchDialog
+      repo={repo}
+      onClose={vi.fn()}
+      onSwitch={vi.fn()}
+      onDeleted={onDeleted}
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "删除本地分支 wip" }),
+  );
+  const confirmDialog = screen.getByRole("dialog", {
+    name: "删除本地分支确认",
+  });
+  fireEvent.click(within(confirmDialog).getByRole("button", { name: "删除" }));
+  await within(confirmDialog).findByText("分支 wip 尚未合并到当前分支");
+  const forceBtn = within(confirmDialog).getByRole("button", {
+    name: "强制删除",
+  });
+  fireEvent.click(forceBtn);
+  await vi.waitFor(() =>
+    expect(deleteBranch).toHaveBeenLastCalledWith(repo.path, "wip", true),
+  );
+  await vi.waitFor(() => expect(onDeleted).toHaveBeenCalledOnce());
 });

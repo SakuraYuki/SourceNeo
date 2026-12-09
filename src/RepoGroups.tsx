@@ -77,7 +77,6 @@ export function RepoGroupsDialog({
     <Dialog label="管理仓库分组" onClose={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <h2>管理仓库分组</h2>
-        <p>每个仓库归属一个分组。删除分组后，仓库回到“未分组”。</p>
         <div className="group-list">
           {groups.map((g) => (
             <div className="group-editor-row" key={g.name}>
@@ -159,7 +158,7 @@ export function RepoGroupsDialog({
             origin={removing.origin}
             label="删除分组确认"
             title={`删除分组 ${removing.name}？`}
-            description="组内仓库会回到“未分组”，磁盘上的仓库和改动都会保留。"
+            description="组内仓库将移回“未分组”，不影响本地文件。"
             confirmText="删除分组"
             busy={pending}
             error={error}

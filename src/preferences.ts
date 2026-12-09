@@ -1,4 +1,5 @@
-export type Theme = "light" | "dark";
+export type Theme = "system" | "light" | "dark";
+export type ResolvedTheme = "light" | "dark";
 export type Layout = "side" | "stacked";
 export const MIN_PANEL_WIDTH = 260;
 export const MAX_PANEL_WIDTH = 560;
@@ -19,10 +20,14 @@ export function savePreference(key: string, value: string) {
 }
 export function initialTheme(): Theme {
   const saved = read("theme");
-  if (saved === "light" || saved === "dark") return saved;
-  return window.matchMedia("(prefers-color-scheme: light)").matches
-    ? "light"
-    : "dark";
+  if (saved === "system" || saved === "light" || saved === "dark") return saved;
+  return "system";
+}
+export function resolveTheme(theme: Theme): ResolvedTheme {
+  if (theme === "light" || theme === "dark") return theme;
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
 }
 export function initialLayout(): Layout {
   return read("layout") === "stacked" ? "stacked" : "side";
@@ -36,6 +41,7 @@ export function initialPanelWidth(): number {
     : 420;
 }
 export function applyTheme(theme: Theme) {
-  document.documentElement.dataset.theme = theme;
-  document.documentElement.style.colorScheme = theme;
+  const resolved = resolveTheme(theme);
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.style.colorScheme = resolved;
 }

@@ -11,6 +11,7 @@ pub struct Snapshot {
     refs: HashMap<String, Vec<String>>,
     shallow: bool,
     query: HistoryQuery,
+    file_specs: Vec<String>,
 }
 impl Snapshot {
     pub fn new(repo: &Repo, id: String, all: bool, query: HistoryQuery) -> Result<Self> {
@@ -20,9 +21,16 @@ impl Snapshot {
                 "搜索内容须为不超过 512 字节的单行文本",
             ));
         }
-        if !query.text.is_empty() && !["message", "author", "sha"].contains(&query.field.as_str()) {
+        if !query.text.is_empty()
+            && !["message", "author", "sha", "file"].contains(&query.field.as_str())
+        {
             return Err(GitError::new("query", "无效的搜索类型"));
         }
+        let file_specs = if query.field == "file" && !query.text.is_empty() {
+            file_pathspecs(&query.text)?
+        } else {
+            vec![]
+        };
         let path = Path::new(&repo.path);
         let head = git::run(path, &["rev-parse", "--verify", "HEAD"])
             .ok()
@@ -80,6 +88,7 @@ impl Snapshot {
             refs,
             shallow: git::run(path, &["rev-parse", "--is-shallow-repository"])?.trim() == "true",
             query,
+            file_specs,
         })
     }
     pub fn page(&self, offset: usize, count: usize) -> Result<History> {
@@ -114,7 +123,7 @@ impl Snapshot {
         .into();
         args.push(format!("--skip={offset}"));
         args.push(format!("--max-count={}", count + 1));
-        if !self.query.text.is_empty() {
+        if !self.query.text.is_empty() && self.query.field != "file" {
             if self.query.field == "sha" {
                 args.push("--no-walk".into());
             } else {
@@ -133,6 +142,7 @@ impl Snapshot {
         }
         args.extend(self.revisions.iter().cloned());
         args.push("--".into());
+        args.extend(self.file_specs.iter().cloned());
         let raw = git::run(
             Path::new(&self.path),
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -162,6 +172,26 @@ impl Snapshot {
             shallow: self.shallow,
         })
     }
+}
+
+fn file_pathspecs(text: &str) -> Result<Vec<String>> {
+    let normalized = text.trim().replace('\\', "/");
+    let mut path = normalized.trim_start_matches('/');
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.trim_start_matches('/');
+    }
+    if path.is_empty() {
+        return Err(GitError::new("query", "请输入有效的文件路径或关键词"));
+    }
+    let mut escaped = String::new();
+    for ch in path.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    let prefix = format!(":(icase,glob)**/*{escaped}");
+    Ok(vec![format!("{prefix}*"), format!("{prefix}*/**")])
 }
 
 pub fn compare(repo: &Repo) -> Result<Comparison> {

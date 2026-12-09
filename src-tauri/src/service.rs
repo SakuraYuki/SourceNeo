@@ -302,10 +302,33 @@ impl Service {
         Ok(())
     }
     pub fn open_tool(&self, path: &str, kind: &str) -> Result<()> {
-        self.with_repo(path, Access::ReadOnly, |repo| {
-            let spec = crate::tools::plan(&repo.path, kind, &self.tool_settings(), cfg!(windows))?;
-            crate::tools::launch(&spec)
-        })
+        let target = if self
+            .saved
+            .lock()
+            .unwrap()
+            .repos
+            .iter()
+            .any(|r| r.path == path)
+        {
+            self.with_repo(path, Access::ReadOnly, |repo| Ok(repo.path.clone()))?
+        } else {
+            let mut found = None;
+            for repo in self.list() {
+                if let Ok(trees) = self.with_repo(&repo.path, Access::ReadOnly, git::worktrees) {
+                    if let Some(tree) = trees.into_iter().find(|t| {
+                        !t.prunable
+                            && Path::new(&t.path).is_dir()
+                            && git::same_worktree_path(&t.path, path)
+                    }) {
+                        found = Some(tree.path);
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| GitError::new("path", "仓库已从列表移除"))?
+        };
+        let spec = crate::tools::plan(&target, kind, &self.tool_settings(), cfg!(windows))?;
+        crate::tools::launch(&spec)
     }
     pub fn add(&self, path: &str) -> Result<Repo> {
         let repo = {
@@ -313,6 +336,10 @@ impl Service {
             git::discover(path)?
         };
         let mut saved = self.saved.lock().unwrap();
+        // Discovery can finish just before another request removes the worktree.
+        if !Path::new(&repo.path).is_dir() {
+            return Err(GitError::new("path", "仓库目录已不存在，请重新选择"));
+        }
         if let Some(existing) = saved.repos.iter().find(|r| r.path == repo.path) {
             return Ok(existing.clone());
         }
@@ -436,6 +463,76 @@ impl Service {
     }
     pub fn branches(&self, path: &str) -> Result<Vec<Branch>> {
         self.with_repo(path, Access::ReadOnly, git::branches)
+    }
+    pub fn delete_branch(&self, path: &str, name: &str, force: bool) -> Result<()> {
+        self.with_repo(path, Access::Write, |repo| {
+            git::check_locks(repo)?;
+            git::delete_branch(repo, name, force)?;
+            self.log(path, "success", format!("已删除本地分支 · {name}"));
+            Ok(())
+        })
+    }
+    pub fn repo_worktrees(&self, path: &str) -> Result<Vec<Worktree>> {
+        self.with_repo(path, Access::ReadOnly, git::worktrees)
+    }
+    pub fn remove_worktree(&self, path: &str, worktree_path: &str, force: bool) -> Result<()> {
+        self.with_repo(path, Access::Write, |repo| {
+            git::check_locks(repo)?;
+            let target = git::worktrees(repo)?
+                .into_iter()
+                .find(|tree| git::same_worktree_path(&tree.path, worktree_path))
+                .ok_or_else(|| GitError::new("worktree", "未找到该 worktree，请刷新列表"))?;
+            git::remove_worktree(repo, &target, force)?;
+            let matches = |p: &str| git::same_worktree_path(&target.path, p);
+            let config_result = {
+                let mut saved = self.saved.lock().unwrap();
+                let count = saved.repos.len();
+                saved.repos.retain(|r| !matches(&r.path));
+                if saved.repos.len() != count {
+                    for group in &mut saved.groups {
+                        group.paths.retain(|p| !matches(p));
+                    }
+                    // Fetch times shared by the remaining worktrees use the common Git directory.
+                    saved.fetched.retain(|p, _| !matches(p));
+                    self.persist(&saved)
+                } else {
+                    Ok(())
+                }
+            };
+            self.errors.lock().unwrap().retain(|p, _| !matches(p));
+            self.log(
+                path,
+                "success",
+                format!("已删除 worktree · {}", target.path),
+            );
+            config_result.map_err(|e| {
+                GitError::new(
+                    &e.kind,
+                    format!("worktree 已删除，但仓库列表未能保存：{}", e.message),
+                )
+            })
+        })
+    }
+    pub fn repo_stashes(&self, path: &str) -> Result<Vec<StashEntry>> {
+        self.with_repo(path, Access::ReadOnly, git::stashes)
+    }
+    pub fn stash_changes(&self, path: &str, reference: &str) -> Result<Vec<ChangedFile>> {
+        self.with_repo(path, Access::ReadOnly, |repo| {
+            git::stash_changes(repo, reference)
+        })
+    }
+    pub fn stash_diff(&self, path: &str, reference: &str, file: &str) -> Result<String> {
+        self.with_repo(path, Access::ReadOnly, |repo| {
+            git::stash_diff(repo, reference, file)
+        })
+    }
+    pub fn drop_stash(&self, path: &str, reference: &str, hash: &str) -> Result<()> {
+        self.with_repo(path, Access::Write, |repo| {
+            git::check_locks(repo)?;
+            git::drop_stash(repo, reference, hash)?;
+            self.log(path, "success", format!("已删除 stash · {reference}"));
+            Ok(())
+        })
     }
     pub fn working_changes(&self, path: &str) -> Result<Vec<ChangedFile>> {
         self.with_repo(path, Access::ReadOnly, git::working_changes)

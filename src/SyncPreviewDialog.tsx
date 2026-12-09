@@ -37,10 +37,9 @@ export function SyncPreviewDialog({
   return (
     <Dialog label="同步前预览" onClose={onClose}>
       <div className="modal feature-modal">
-        <h2>同步前预览 · {repo.name}</h2>
-        <p>
-          预览不联网。实际同步会先
-          抓取，再重新校验；远端更新、冲突或被忽略文件可能改变结果。
+        <h2>同步预览 · {repo.name}</h2>
+        <p className="modal-subtitle">
+          基于本地引用预估，实际同步时会先抓取远端
         </p>
         {error ? (
           <p role="alert" className="error-text">
@@ -60,15 +59,15 @@ export function SyncPreviewDialog({
               </dd>
               <dt>有效策略</dt>
               <dd>{preview.policy || "不可用"}</dd>
-              <dt>最后成功获取</dt>
+              <dt>上次抓取</dt>
               <dd>
                 {preview.status.lastFetched
                   ? new Date(preview.status.lastFetched * 1000).toLocaleString(
                       "zh-CN",
                     )
-                  : "从未获取，远端状态未知"}
+                  : "尚未获取"}
               </dd>
-              <dt>当前已知差异</dt>
+              <dt>本地 / 上游</dt>
               <dd>
                 本地独有 {preview.status.ahead} · 上游独有{" "}
                 {preview.status.behind}

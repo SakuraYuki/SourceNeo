@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { Theme } from "./preferences";
 import type {
   Repo,
   RepoStatus,
@@ -20,11 +21,16 @@ import type {
   OperationProgress,
   RepoFlagsPatch,
   NetworkSettings,
+  Worktree,
+  StashEntry,
+  ToolSuggestions,
 } from "./types";
 export const desktop = isTauri();
 export const api = {
-  theme: (theme: "light" | "dark") =>
-    desktop ? getCurrentWindow().setTheme(theme) : Promise.resolve(),
+  theme: (theme: Theme) =>
+    desktop
+      ? getCurrentWindow().setTheme(theme === "system" ? null : theme)
+      : Promise.resolve(),
   list: () => (desktop ? invoke<Repo[]>("list_repos") : Promise.resolve([])),
   groups: () =>
     desktop ? invoke<RepoGroup[]>("repo_groups") : Promise.resolve([]),
@@ -80,6 +86,12 @@ export const api = {
   remotes: (path: string) => invoke<string[]>("fetch_remotes", { path }),
   toolSettings: () =>
     invoke<{ terminal: string; editor: string }>("tool_settings"),
+  toolSuggestions: () =>
+    desktop
+      ? invoke<ToolSuggestions>("tool_suggestions")
+      : Promise.resolve({ terminals: [], editors: [] }),
+  pickTool: () =>
+    open({ directory: false, multiple: false, title: "选择外部工具" }),
   networkSettings: () => invoke<NetworkSettings>("network_settings"),
   saveNetworkSettings: (settings: NetworkSettings) =>
     invoke<void>("save_network_settings", { settings }),
@@ -88,6 +100,22 @@ export const api = {
   openTool: (path: string, kind: string) =>
     invoke<void>("open_tool", { path, kind }),
   branches: (path: string) => invoke<Branch[]>("repo_branches", { path }),
+  deleteBranch: (path: string, name: string, force = false) =>
+    invoke<void>("delete_branch", { path, name, force: Boolean(force) }),
+  worktrees: (path: string) => invoke<Worktree[]>("repo_worktrees", { path }),
+  removeWorktree: (path: string, worktreePath: string, force = false) =>
+    invoke<void>("remove_worktree", {
+      path,
+      worktreePath,
+      force: Boolean(force),
+    }),
+  stashes: (path: string) => invoke<StashEntry[]>("repo_stashes", { path }),
+  stashChanges: (path: string, reference: string) =>
+    invoke<ChangedFile[]>("stash_changes", { path, reference }),
+  stashDiff: (path: string, reference: string, file: string) =>
+    invoke<string>("stash_diff", { path, reference, file }),
+  dropStash: (path: string, reference: string, hash: string) =>
+    invoke<void>("drop_stash", { path, reference, hash }),
   workingChanges: (path: string) =>
     invoke<ChangedFile[]>("working_changes", { path }),
   workingDiff: (path: string, file: string, side: string) =>
