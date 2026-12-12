@@ -185,10 +185,15 @@ fn file_pathspecs(text: &str) -> Result<Vec<String>> {
     }
     let mut escaped = String::new();
     for ch in path.chars() {
-        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
-            escaped.push('\\');
+        // Git for Windows normalizes backslashes to path separators. A
+        // one-character glob class matches the literal on both platforms.
+        if matches!(ch, '*' | '?' | '[' | ']') {
+            escaped.push('[');
+            escaped.push(ch);
+            escaped.push(']');
+        } else {
+            escaped.push(ch);
         }
-        escaped.push(ch);
     }
     let prefix = format!(":(icase,glob)**/*{escaped}");
     Ok(vec![format!("{prefix}*"), format!("{prefix}*/**")])
