@@ -1,6 +1,6 @@
 use super::*;
 
-const HEIGHT: f32 = 34.;
+const HEIGHT: f32 = 32.;
 const FIELDS: [(usize, &str); 4] = [(0, "提交说明"), (1, "作者"), (2, "SHA"), (3, "文件路径")];
 
 #[derive(Default)]
@@ -215,12 +215,8 @@ impl Desktop {
         let width = ui.available_width();
         let mut query_changed = false;
         let mut load = false;
-        ui.row().w_fill().h(44).px(12).gap(8).children(|ui| {
-            if ui
-                .select(&mut self.feed.field, &FIELDS)
-                .small()
-                .w(95)
-                .changed()
+        ui.row().w_fill().h(38).px(10).gap(6).children(|ui| {
+            if ui.select(&mut self.feed.field, &FIELDS).w(94).changed()
                 && !self.feed.search.is_empty()
             {
                 query_changed = true;
@@ -325,14 +321,14 @@ impl Desktop {
             0.
         };
         let labels = ui.theme();
-        ui.canvas(Sizing::FILL, 27).paint(|p| {
+        ui.canvas(Sizing::FILL, 24).paint(|p| {
             let (w, h) = p.size();
             let (author, date, sha) = columns(w);
             p.rect(Rect::new(0., 0., w, h), labels.muted);
             let mut title = |x, name| {
                 p.text(
-                    Font::ui(11.5).weight(cpui::FontWeight(500)),
-                    (x, 5.),
+                    Font::ui(11.).weight(cpui::FontWeight(500)),
+                    (x, 4.5),
                     name,
                     labels.muted_foreground,
                 )
@@ -381,28 +377,31 @@ impl Desktop {
             }
             let row = &self.feed.rows[i];
             let c = &row.commit;
+            let pointer = ui.pointer();
+            let mut tooltip = None;
             let response = ui
                 .canvas(Sizing::FILL, HEIGHT)
                 .focusable()
                 .keys(&[Key::Enter, Key::Up, Key::Down])
-                .aria_label(format_args!("{} {} {}", c.subject, c.author, row.date))
+                .aria_label(format_args!(
+                    "{} {} {} {}",
+                    c.subject, c.hash, c.author, row.date
+                ))
                 .paint(|p| {
-                    row.draw(
+                    tooltip = row.draw(
                         p,
                         graph_width,
                         self.feed.width,
                         selected == Some(c.hash.as_str()),
+                        pointer,
                     );
                 });
             if self.feed.focus_row == Some(i) {
                 ui.focus(&response);
                 self.feed.focus_row = None;
             }
-            if response.hovered() {
-                ui.tooltip(
-                    &response,
-                    format_args!("{}\n{}\n{} · {}", c.subject, c.hash, c.author, row.date),
-                );
+            if let Some(text) = tooltip {
+                ui.tooltip(&response, text);
             }
             if response.clicked() || ui.key_pressed_on(&response, Key::Enter) {
                 choose = Some(i);
@@ -449,7 +448,14 @@ fn columns(w: f32) -> (f32, f32, f32) {
 }
 
 impl Row {
-    fn draw(&self, p: &mut Painter<'_>, graph: f32, lanes: usize, selected: bool) {
+    fn draw<'a>(
+        &'a self,
+        p: &mut Painter<'_>,
+        graph: f32,
+        lanes: usize,
+        selected: bool,
+        pointer: Option<(f32, f32)>,
+    ) -> Option<&'a str> {
         let (w, h) = p.size();
         let t = *p.theme();
         let bg = if selected {
@@ -500,6 +506,14 @@ impl Row {
                 p.rounded(Rect::new(pos - 2., h / 2. - 2., 4., 4.), 2., bg);
             }
         }
+        let rect = p.response().rect();
+        let hover = pointer.filter(|_| p.response().hovered());
+        let mut tooltip = None;
+        let mut check = |area: Rect, shown: &str, full: &'a str| {
+            if shown != full && hover.is_some_and(|(x, y)| area.contains(x - rect.x, y - rect.y)) {
+                tooltip = Some(full);
+            }
+        };
         let mut left = graph + 10.;
         for reference in &c.refs {
             if sha - left < 160. {
@@ -521,44 +535,82 @@ impl Row {
             let font = Font::ui(11.).weight(cpui::FontWeight(500));
             let value = fit(p, font, label, (sha - left - 120.).min(130.));
             let len = p.measure(font, &value) + 14.;
-            p.rounded(Rect::new(left, 7., len, 20.), 5., bg.mix(fg, 0.115));
-            p.text(font, (left + 7., 9.5), value, fg);
+            let badge = Rect::new(left, 7., len, 18.);
+            check(badge, &value, label);
+            p.rounded(badge, 4., bg.mix(fg, 0.115));
+            p.text(font, (left + 7., 8.5), value, fg);
             left += len + 5.;
         }
-        p.text(
-            font,
-            (left, 8.),
-            fit(p, font, &c.subject, sha - left - 12.),
-            t.foreground,
-        );
+        let subject = Rect::new(left, 7., sha - left - 12., 18.);
+        let value = fit(p, font, &c.subject, subject.w);
+        check(subject, &value, &c.subject);
+        p.text(font, (subject.x, subject.y), value, t.foreground);
         p.text(
             Font::mono(11.5),
-            (sha, 9.),
+            (sha, 8.),
             short(&c.hash),
             t.muted_foreground,
         );
         if author > 0. {
-            p.text(
-                Font::ui(12.),
-                (sha + 82., 8.5),
-                fit(p, Font::ui(12.), &c.author, author - 10.),
-                t.muted_foreground,
-            );
+            let area = Rect::new(sha + 82., 7.5, author - 10., 17.);
+            let font = Font::ui(12.);
+            let value = fit(p, font, &c.author, area.w);
+            check(area, &value, &c.author);
+            p.text(font, (area.x, area.y), value, t.muted_foreground);
         }
         if date > 0. {
             p.text(
                 Font::mono(11.5),
-                (w - date, 9.),
+                (w - date, 8.),
                 &self.date,
                 t.muted_foreground,
             );
         }
+        tooltip
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_tooltip_only_shows_the_clipped_field_under_the_pointer() {
+        struct History(Row, Option<String>);
+        impl App for History {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let pointer = ui.pointer();
+                ui.canvas(720, HEIGHT).paint(|p| {
+                    self.1 = self.0.draw(p, 52., 1, false, pointer).map(str::to_owned);
+                });
+            }
+        }
+        let branch = "feature/".repeat(10);
+        let commit = Commit {
+            hash: "a".repeat(40),
+            subject: "提交说明".repeat(12),
+            author: "提交作者".repeat(6),
+            date: String::new(),
+            parents: vec![],
+            refs: vec![format!("refs/heads/{branch}")],
+        };
+        let mut app = History(Lanes::default().place(commit), None);
+        let mut ctx = cpui::Context::new(theme(false));
+        let mut target = cpui::Offscreen::new(720., HEIGHT, 1.).unwrap();
+        ctx.frame(&mut target, &mut app);
+        let mut hover = |x, app: &mut History| {
+            ctx.input.pointer = Some((x, HEIGHT / 2.));
+            ctx.frame(&mut target, app);
+            app.1.clone()
+        };
+        assert_eq!(hover(18., &mut app), None);
+        assert_eq!(hover(70., &mut app), Some(branch));
+        assert_eq!(hover(235., &mut app), Some(app.0.commit.subject.clone()));
+        assert_eq!(hover(390., &mut app), None);
+        assert_eq!(hover(470., &mut app), Some(app.0.commit.author.clone()));
+        app.0.commit.subject = "已更新".into();
+        assert_eq!(hover(235., &mut app), None);
+    }
 
     #[test]
     fn merge_parents_rejoin_across_pages_without_crossing_unrelated_roots() {

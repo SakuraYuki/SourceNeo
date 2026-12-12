@@ -1,6 +1,21 @@
 use super::*;
 use dialogs::Confirm;
 use operations::stage;
+use std::borrow::Cow;
+
+fn stash_columns<'a>(
+    branch: &'a str,
+    message: &'a str,
+    width: f32,
+) -> (Cow<'a, str>, Option<&'a str>) {
+    if branch.is_empty() {
+        (Cow::Borrowed(message), None)
+    } else if width > 690. {
+        (Cow::Borrowed(message), Some(branch))
+    } else {
+        (Cow::Owned(format!("{branch} · {message}")), None)
+    }
+}
 
 impl Desktop {
     pub fn window(&mut self, ui: &mut Ui<'_>) {
@@ -17,15 +32,15 @@ impl Desktop {
         ui.column().fill().children(|ui| {
             ui.row()
                 .w_fill()
-                .h(inset.height.max(46.))
-                .pl(inset.left + 12.)
-                .pr(inset.right + 12.)
-                .gap(8)
+                .h(inset.height.max(38.))
+                .pl(inset.left + 9.)
+                .pr(inset.right + 9.)
+                .gap(6)
                 .drag_window()
                 .bg(t.muted)
                 .children(|ui| {
-                    ui.image(&self.logo).size(23, 23).alt("SourceNeo");
-                    ui.text("SourceNeo").text_size(14).font_semibold();
+                    ui.image(&self.logo).size(20, 20).alt("SourceNeo");
+                    ui.text("SourceNeo").text_size(13).font_semibold();
                     if !self.repos.is_empty() {
                         ui.vertical_separator();
                         if width - inset.left - inset.right > 820. {
@@ -121,7 +136,7 @@ impl Desktop {
                 let stacked = self.prefs.stacked || width < 820.;
                 // At minimum window size the stacked sidebar would leave only a
                 // single line of code. Bring it back when the preview closes.
-                if stacked && self.viewer.is_some() && height - self.prefs.stack_height < 595. {
+                if stacked && self.viewer.is_some() && height - self.prefs.stack_height < 520. {
                     self.content(ui);
                 } else {
                     let mut extent = if stacked {
@@ -134,14 +149,14 @@ impl Desktop {
                         let split = if stacked {
                             split
                                 .vertical()
-                                .min(146)
-                                .max((height - 360.).max(146.))
+                                .min(124)
+                                .max((height - 360.).max(124.))
                                 .min_rest(300)
                         } else {
-                            split.min(245).max(530).min_rest(560)
+                            split.min(260).max(560).min_rest(560)
                         };
                         split
-                            .first(|ui| self.repo_panel(ui))
+                            .first(|ui| self.repo_panel(ui, stacked))
                             .second(|ui| self.content(ui));
                     });
                     if stacked {
@@ -154,8 +169,8 @@ impl Desktop {
             ui.separator();
             ui.row()
                 .w_fill()
-                .h(25)
-                .px(13)
+                .h(22)
+                .px(9)
                 .gap(8)
                 .bg(t.muted)
                 .children(|ui| {
@@ -172,13 +187,7 @@ impl Desktop {
                         ui.text("就绪").text_size(11).muted();
                     }
                     ui.vertical_separator();
-                    ui.text(&self.selected)
-                        .mono()
-                        .text_size(11)
-                        .muted()
-                        .w_fill()
-                        .truncate()
-                        .tooltip(&self.selected);
+                    truncated(ui, &self.selected, Font::mono(11.), t.muted_foreground);
                     if let Some(secs) = self
                         .statuses
                         .get(&self.selected)
@@ -208,21 +217,30 @@ impl Desktop {
             .get(&repo.path)
             .map(|s| s.branch.clone())
             .unwrap_or_else(|| "切换分支".into());
-        ui.row().w_fill().h(46).px(14).gap(6).children(|ui| {
+        ui.row().w_fill().h(32).px(10).gap(5).children(|ui| {
             ui.icon(IconName::FolderOpen).size(17).text_color(t.accent);
-            ui.text(&repo.name)
-                .font_semibold()
-                .text_size(15)
-                .truncate()
-                .w_fill()
-                .tooltip(&repo.path);
+            truncated(
+                ui,
+                &repo.name,
+                Font::ui(13.).weight(cpui::FontWeight::SEMIBOLD),
+                t.foreground,
+            );
+            // CPUI buttons don't truncate their label. Leave room for both
+            // icons, the gaps between them and the button's horizontal padding.
+            let branch_width = (width * 0.24).min(218.);
+            let adornments = 2. * (t.font_size + 2.) + 5. * t.spacing;
+            let label = fit_text(&branch, branch_width - adornments, |s| {
+                ui.font_system().measure(Font::ui(t.font_size), s)
+            });
             if ui
-                .button(&branch)
+                .button(&label)
+                .aria_label(&branch)
+                .aria_description("切换或管理分支")
                 .icon(IconName::GitBranch)
                 .icon_end(IconName::ChevronDown)
                 .ghost()
-                .w((width * 0.24).min(218.))
-                .tooltip("切换或管理分支")
+                .w(branch_width)
+                .when(label != branch, |b| b.tooltip(&branch))
                 .disabled(busy)
                 .clicked()
             {
@@ -251,7 +269,7 @@ impl Desktop {
                 .icon(IconName::Eye)
                 .ghost()
                 .disabled(busy)
-                .tooltip("预览同步计划，不联网")
+                .aria_description("预览同步计划，不联网")
                 .clicked()
             {
                 self.sync_preview(&repo);
@@ -283,11 +301,11 @@ impl Desktop {
         let mut details = false;
         if let Some(status) = self.statuses.get(&self.selected) {
             let fg = status_color(t, status);
-            let (_, bar) = ui
+            let (text_clicked, bar) = ui
                 .row()
                 .w_fill()
-                .h(34)
-                .px(14)
+                .h(30)
+                .px(10)
                 .gap(9)
                 .bg(t.background.mix(fg, 0.075))
                 .children_with_response(|ui| {
@@ -298,44 +316,35 @@ impl Desktop {
                     })
                     .size(15)
                     .text_color(fg);
-                    ui.text(&status.message)
-                        .text_color(fg)
-                        .text_size(12)
-                        .w_fill()
-                        .truncate()
-                        .tooltip(&status.message);
+                    let mut clicked = truncated(ui, &status.message, Font::ui(12.), fg).clicked();
                     if repo.sync_disabled {
                         chip(ui, "禁止同步", t.warning);
                     }
                     if let Some(upstream) = &status.upstream {
                         if width > 650. {
-                            ui.text(upstream)
-                                .mono()
-                                .text_size(11)
-                                .muted()
-                                .w(132)
-                                .truncate()
-                                .tooltip(upstream);
+                            clicked |= truncated_width(
+                                ui,
+                                upstream,
+                                Font::mono(11.),
+                                t.muted_foreground,
+                                132,
+                            )
+                            .clicked();
                         }
                     }
                     ui.icon(IconName::ChevronRight).size(12).text_color(fg);
+                    clicked
                 });
-            details = bar.clicked();
+            details = bar.clicked() || text_clicked;
         } else if let Some(e) = self.failures.get(&self.selected) {
-            let (_, bar) = ui
+            let (message, bar) = ui
                 .row()
                 .w_fill()
-                .h(34)
-                .px(14)
+                .h(30)
+                .px(10)
                 .bg(t.background.mix(t.danger, 0.07))
-                .children_with_response(|ui| {
-                    ui.text(e)
-                        .text_color(t.danger)
-                        .truncate()
-                        .w_fill()
-                        .tooltip(e);
-                });
-            details = bar.clicked();
+                .children_with_response(|ui| truncated(ui, e, Font::ui(12.), t.danger));
+            details = bar.clicked() || message.clicked();
         }
         if details {
             self.open(Dialog::Status(repo.clone()));
@@ -350,7 +359,7 @@ impl Desktop {
             }
         };
         let (worktrees, stashes) = self.tab_counts.unwrap_or_default();
-        ui.row().w_fill().h(39).px(10).children(|ui| {
+        ui.row().w_fill().h(32).px(8).children(|ui| {
             ui.tabs(
                 &mut tab,
                 &[
@@ -497,19 +506,17 @@ impl Desktop {
         let Some(c) = &self.lists.comparison else {
             return;
         };
+        let t = ui.theme();
         let mut selected = None;
-        ui.row().w_fill().h(35).px(12).gap(8).children(|ui| {
+        ui.row().w_fill().h(32).px(10).gap(6).children(|ui| {
             ui.icon(IconName::Compare).size(15);
-            ui.text(format!(
+            let title = format!(
                 "{}   {}  →  HEAD   {}",
                 c.upstream,
                 short(&c.target),
                 short(&c.head)
-            ))
-            .w_fill()
-            .truncate()
-            .mono()
-            .text_size(12);
+            );
+            truncated(ui, &title, Font::mono(12.), t.foreground);
             if ui
                 .button(format!("文件差异  {}", c.files.len()))
                 .small()
@@ -544,21 +551,17 @@ impl Desktop {
                         .row_height(32)
                         .show(|ui, i| {
                             let commit = &history.commits[i];
-                            let bg = ui.theme().muted;
-                            let (_, row) = ui
+                            let (subject, row) = ui
                                 .row()
                                 .fill()
                                 .px(6)
                                 .gap(9)
-                                .hover(|s| s.bg(bg))
+                                .hover(|s| s.bg(t.muted))
                                 .children_with_response(|ui| {
                                     ui.text(short(&commit.hash)).mono().text_size(11).muted();
-                                    ui.text(&commit.subject).w_fill().truncate().text_size(12);
+                                    truncated(ui, &commit.subject, Font::ui(12.), t.foreground)
                                 });
-                            if row.hovered() {
-                                ui.tooltip(&row, &commit.subject);
-                            }
-                            if row.clicked() {
+                            if row.clicked() || subject.clicked() {
                                 selected = Some(Source::Commit(commit.clone()));
                             }
                         });
@@ -576,26 +579,29 @@ impl Desktop {
         let mut open = None;
         ui.list(self.lists.worktrees.len())
             .fill()
-            .row_height(82)
+            .row_height(60)
             .show(|ui, i| {
                 let tree = &self.lists.worktrees[i];
                 ui.row()
                     .fill()
-                    .px(16)
-                    .gap(8)
+                    .px(10)
+                    .gap(6)
                     .hover(|s| s.bg(t.muted))
                     .children(|ui| {
-                        ui.icon(IconName::Worktree).size(20).text_color(t.accent);
-                        ui.column().w_fill().gap(4).children(|ui| {
+                        ui.icon(IconName::Worktree).size(17).text_color(t.accent);
+                        ui.column().w_fill().gap(2).children(|ui| {
                             ui.row().w_fill().gap(5).children(|ui| {
-                                ui.text(tree.branch.as_deref().unwrap_or(if tree.bare {
+                                let branch = tree.branch.as_deref().unwrap_or(if tree.bare {
                                     "裸仓库"
                                 } else {
                                     "游离 HEAD"
-                                }))
-                                .font_semibold()
-                                .truncate()
-                                .w_fill();
+                                });
+                                truncated(
+                                    ui,
+                                    branch,
+                                    Font::ui(12.).weight(cpui::FontWeight::SEMIBOLD),
+                                    t.foreground,
+                                );
                                 if tree.main {
                                     chip(ui, "主工作树", t.accent);
                                 }
@@ -610,22 +616,11 @@ impl Desktop {
                                 }
                                 ui.text(short(&tree.head)).mono().text_size(11).muted();
                             });
-                            ui.text(&tree.path)
-                                .mono()
-                                .text_size(12)
-                                .muted()
-                                .truncate()
-                                .w_fill()
-                                .tooltip(&tree.path);
+                            truncated(ui, &tree.path, Font::mono(12.), t.muted_foreground);
                             if let Some(reason) =
                                 tree.lock_reason.as_ref().or(tree.prune_reason.as_ref())
                             {
-                                ui.text(reason)
-                                    .text_size(11)
-                                    .text_color(t.warning)
-                                    .w_fill()
-                                    .truncate()
-                                    .tooltip(reason);
+                                truncated(ui, reason, Font::ui(11.), t.warning);
                             }
                         });
                         if !tree.prunable && !tree.bare {
@@ -679,16 +674,16 @@ impl Desktop {
         let mut remove = None;
         ui.list(self.lists.stashes.len())
             .fill()
-            .row_height(60)
+            .row_height(34)
             .show(|ui, i| {
                 let entry = &self.lists.stashes[i];
                 let active =
                     self.viewer.as_ref().and_then(|v| v.source.hash()) == Some(entry.hash.as_str());
-                let (_, line) = ui
+                let (text_clicked, line) = ui
                     .row()
                     .fill()
-                    .px(12)
-                    .gap(10)
+                    .px(8)
+                    .gap(8)
                     .bg(if active {
                         t.background.mix(t.accent, 0.12)
                     } else {
@@ -696,22 +691,22 @@ impl Desktop {
                     })
                     .hover(|s| s.bg(t.muted))
                     .children_with_response(|ui| {
-                        ui.icon(IconName::Archive).text_color(t.accent).size(16);
-                        ui.column().w_fill().gap(4).children(|ui| {
-                            ui.text(&entry.message).font_medium().w_fill().truncate();
-                            ui.text(format!(
-                                "{}   {}   {}   {}",
-                                entry.reference,
-                                short(&entry.hash),
-                                entry.branch,
-                                time(&entry.date)
-                            ))
+                        ui.icon(IconName::Archive).text_color(t.accent).size(14);
+                        ui.text(&entry.reference)
                             .mono()
                             .text_size(11)
-                            .muted()
-                            .w_fill()
-                            .truncate();
-                        });
+                            .text_color(t.accent);
+                        let (message, branch) =
+                            stash_columns(&entry.branch, &entry.message, ui.available_width());
+                        let mut clicked =
+                            truncated(ui, &message, Font::ui(12.), t.foreground).clicked();
+                        if let Some(branch) = branch {
+                            clicked |=
+                                truncated_width(ui, branch, Font::ui(11.), t.muted_foreground, 98)
+                                    .clicked();
+                        }
+                        ui.text(short(&entry.hash)).mono().text_size(11).muted();
+                        ui.text(time(&entry.date)).text_size(11).muted();
                         if ui
                             .button("删除 Stash")
                             .icon(IconName::Trash)
@@ -723,8 +718,9 @@ impl Desktop {
                         {
                             remove = Some(entry.clone());
                         }
+                        clicked
                     });
-                if line.clicked() {
+                if line.clicked() || text_clicked {
                     selected = Some(entry.clone());
                 }
             });
@@ -739,7 +735,7 @@ impl Desktop {
     fn logs(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         let lists = &mut self.lists;
-        ui.row().w_fill().h(42).px(10).gap(8).children(|ui| {
+        ui.row().w_fill().h(36).px(10).gap(6).children(|ui| {
             ui.text_input(&mut lists.log_search)
                 .placeholder("搜索最近 500 条日志")
                 .icon(IconName::Search)
@@ -787,14 +783,14 @@ impl Desktop {
         } else {
             ui.list(logs.len())
                 .fill()
-                .estimated_row_height(55)
+                .estimated_row_height(44)
                 .show(|ui, i| {
                     let l = logs[i];
                     ui.row()
                         .w_fill()
-                        .px(12)
-                        .py(9)
-                        .gap(10)
+                        .px(10)
+                        .py(5)
+                        .gap(8)
                         .hover(|s| s.bg(t.muted))
                         .children(|ui| {
                             let (label, color) = match l.level.as_str() {
@@ -804,18 +800,16 @@ impl Desktop {
                                 _ => ("提示", t.accent),
                             };
                             chip(ui, label, color);
-                            ui.column().w_fill().gap(4).children(|ui| {
+                            ui.column().w_fill().gap(2).children(|ui| {
                                 let phase = l.stage.as_deref().map(stage).unwrap_or("");
                                 let span = l
                                     .elapsed_ms
                                     .map(|v| format!(" · {:.1} 秒", v as f32 / 1000.))
                                     .unwrap_or_default();
                                 let name = if lists.all_logs { l.path.as_str() } else { "" };
-                                ui.text(format!("{}   {name}  {phase}{span}", clock(l.time, true)))
-                                    .muted()
-                                    .text_size(11)
-                                    .w_fill()
-                                    .truncate();
+                                let info =
+                                    format!("{}   {name}  {phase}{span}", clock(l.time, true));
+                                truncated(ui, &info, Font::ui(11.), t.muted_foreground);
                                 ui.text(&l.message).w_fill().selectable();
                             });
                             if icon(ui, IconName::Copy, "复制日志") {
@@ -843,4 +837,17 @@ impl Desktop {
             );
         }
     }
+}
+
+#[test]
+fn stash_keeps_the_branch_in_a_narrow_panel() {
+    let (message, branch) = stash_columns("feat-a", "临时保存", 690.);
+    assert_eq!(message, "feat-a · 临时保存");
+    assert_eq!(branch, None);
+    let (message, branch) = stash_columns("feat-a", "临时保存", 760.);
+    assert_eq!(message, "临时保存");
+    assert_eq!(branch, Some("feat-a"));
+    let (message, branch) = stash_columns("", "临时保存", 560.);
+    assert_eq!(message, "临时保存");
+    assert_eq!(branch, None);
 }

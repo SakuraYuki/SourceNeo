@@ -361,6 +361,21 @@ fn render_desktop() {
     d.app.open(Dialog::Batch);
     d.frame();
     d.screenshot("batch");
+    d.app.modal.close();
+    d.app.prefs.sidebar = 260.;
+    d.app.repos[2].name = "很长的中文仓库名称-LongRepositoryName".into();
+    d.app.selected = d.app.repos[2].path.clone();
+    let status = d.app.statuses.get_mut(&d.app.selected).unwrap();
+    status.branch = "feature/特别长的分支名称/compact-view".into();
+    status.message = "有远程提交可快进拉取".into();
+    status.behind = 128;
+    status.changed = 17;
+    d.target = Offscreen::new(930., 610., 1.).unwrap();
+    d.frame();
+    d.screenshot("narrow-sidebar");
+    d.target = Offscreen::new(760., 580., 1.).unwrap();
+    d.frame();
+    d.screenshot("stacked");
 }
 
 #[test]
@@ -764,4 +779,32 @@ fn repository_menu_follows_pin_changes_and_can_focus_search() {
     d.frame();
     d.wait_for(|d| d.app.feed.cached());
     assert_eq!(d.app.feed.count(), 1);
+}
+
+#[test]
+fn compact_rows_keep_their_height_with_long_names_and_a_narrow_sidebar() {
+    let mut d = WindowTest::new(940., 640.);
+    d.app.prefs.sidebar = 260.;
+    d.seed();
+    d.app.repos[0].name = "很长的仓库名称-LongRepositoryName".into();
+    let status = d.app.statuses.get_mut(&d.app.selected).unwrap();
+    status.branch = "feature/特别长的分支名称/compact-view".into();
+    d.frame();
+    let height = |prefix: &str| {
+        let bounds = d
+            .context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label().is_some_and(|s| s.starts_with(prefix)))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        bounds.y1 - bounds.y0
+    };
+    assert_eq!(height("很长的仓库名称-LongRepositoryName 未设上游"), 30.);
+    assert_eq!(height("按需加载历史"), 32.);
+    d.click("按需加载历史");
+    d.wait_for(|d| d.labels().iter().any(|l| l.contains("read_page(offset")));
 }
