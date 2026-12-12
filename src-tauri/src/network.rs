@@ -1,7 +1,7 @@
 use crate::model::*;
 use std::{fs, path::Path, process::Command};
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkSettings {
     #[serde(default)]

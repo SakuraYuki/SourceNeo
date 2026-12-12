@@ -1,73 +1,67 @@
 # 开发与验证
 
-以下命令均在仓库根目录执行。
+以下命令在仓库根目录执行。桌面应用由 Rust 构建，使用 [CPUI](https://github.com/DEEIX-AI/cpui) 绘制。沿用 `src-tauri` 目录名，方便原有构建脚本和归档流程继续工作。Tauri CLI 只负责把编译好的可执行文件封装成应用或安装程序。
 
-## 启动
+## 本地运行
 
-需要 Node.js 22.13+、Rust 1.90+（建议 stable）、Git 2.30+，以及对应平台的 [Tauri 开发依赖](https://v2.tauri.app/start/prerequisites/)。macOS 需要 Xcode Command Line Tools；Windows 需要 MSVC C++ Build Tools 和 WebView2。
-
-```sh
-npm ci
-npm run desktop
-```
-
-启动脚本会把用户目录下的 `.cargo/bin` 加入子进程 PATH。Git 仍需要在 PATH 内。打包应用依赖系统 Git；从 Finder 启动时如找不到 Homebrew Git，请确保系统 Git 或受支持的系统 PATH 可用。
+使用 Rust 1.90+ stable、Git 2.30+。在 macOS 13 及以上安装 Xcode Command Line Tools，Windows x64 使用 MSVC C++ Build Tools 和 Windows SDK。Git 需要在应用能找到的 PATH 中。从 Finder 启动时请注意，应用未必继承终端的 PATH。
 
 ```sh
-npm run desktop:build -- --bundles app    # macOS .app
-npm run desktop:build -- --bundles nsis   # Windows 安装程序，在 Windows 上执行
+cargo run --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-产物位于 `src-tauri/target/release/bundle/`。公开版本的构建产物未作开发者签名，macOS 应用未公证。`npm run dev` 仅预览前端，浏览器不能操作本地 Git。
-
-## 验证
-
-```sh
-npm run build
-npm test
-npm run format:check
-cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features
-cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-cargo fmt --manifest-path src-tauri/Cargo.toml --check
-```
-
-测试只创建临时仓库和本地 bare remote，不连接用户远程。场景覆盖同步、ahead / behind、分叉、真实冲突、未完成操作、未提交与忽略文件保护、upstream、空仓库、worktree、失败隔离、Git 锁、hooks、超时、脱敏、浅克隆和真实 merge 拓扑。
-
-前端使用 JSDOM 和 React Testing Library 验证真实组件交互，覆盖弹窗内的添加 / 移除失败与重试、历史加载失败后的虚拟滚动恢复、加载更多时保留滚动位置，以及成功 / 失败同步后的分页恢复。Git 场景另覆盖嵌套仓库元数据丢失时禁止操作父仓库。
-
-历史解析显式指定 UTF-8，并关闭签名、notes、装饰和补丁等额外输出；固定签名提交样本用于验证 SHA、父提交和引用标签，即使启用 `log.showSignature` 且本机没有签名验证工具也能读取。测试另覆盖移除最后一个仓库后清理错误 / 加载状态并忽略迟到请求，以及无效目录、目录权限和缺少 Git 的错误分类；PATH 变更在测试子进程内隔离。
-
-生成可供原生 UI 验收的独立仓库：
+开发时建议隔离配置，避免读写日常使用的仓库列表。下面的脚本用本地 Git 创建独立的演示仓库和配置，输出 JSON。把其中的 `config` 绝对路径填入启动命令。
 
 ```sh
 python3 scripts/create-fixtures.py
-# 从输出中取 config 路径，然后启动调试应用，例如 macOS：
-SOURCENEO_CONFIG_DIR=/path/from/output/config npm run desktop
+SOURCENEO_CONFIG_DIR="/path/from/output/config" cargo run --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-`.github/workflows/build.yml` 分别在 macOS 和 Windows runner 上检查、测试并打包未签名产物。工作流只上传构建产物，Release 由维护者单独发布。当前版本的验证范围见[验证状态](validation.md)。
+PowerShell 可以先设置 `$env:SOURCENEO_CONFIG_DIR`。调试版和发布版都接受这个环境变量。每个配置目录同时只允许运行一个原生实例。旧版使用另一套实例管理方式，两版共用配置时请先退出旧版。
 
-## 实现结构
+## 测试
 
-- `src-tauri/src/git.rs`：Git 命令、输出解析、超时与脱敏。
-- `src-tauri/src/service.rs`：仓库持久化、worktree 协调、有界并发、同步决策和日志。
-- `src-tauri/src/lib.rs`：固定的 Tauri IPC 命令，阻塞工作移到后台执行。
-- `src/graph.ts`：以待访问祖先为图的轨道，所有出边都源自 Git 父提交。
-- `src/HistoryView.tsx`：SVG 图和虚拟列表。
-- `src/App.tsx`：多仓库界面组合；`src/hooks/`：自适应刷新、历史缓存、批量任务与进度轮询。
-- `src-tauri/src/history.rs`：固定引用快照、增量分页、搜索和分支比较。
-- `src-tauri/src/acquisition.rs`：受限目录扫描、在线地址校验与新目录克隆。
-- `src-tauri/src/journal.rs`：脱敏日志的有界持久化与读取恢复。
+```sh
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features
+```
 
-当前版本没有按行暂存、提交编辑器、冲突编辑器、交互式 rebase、AI API、后台自动同步或自动更新。单次历史浏览仍以 5,000 条为上限，搜索可定位未加载历史；真实证书签名、Windows 实机交互和两端统一的内存基准仍需后续验证。
+常规测试包含原生窗口离屏交互和真实 Git 场景。最后一条只测 Git 服务。测试使用临时工作区、本地 bare remote 和回环地址，覆盖冲突、未提交文件、忽略文件保护、分叉整合、标签、锁、超时、工作树、Stash、代理和脱敏。
 
+想检查中文排版、不同窗口大小、大文件滚动和首帧耗时，可以另跑下面两项离屏测试。界面截图写入 `artifacts/native/`，只使用演示数据。
 
-## 性能基准
+```sh
+cargo test --locked --release --manifest-path src-tauri/Cargo.toml --bin sourceneo -- --ignored --test-threads=1 --nocapture
+```
+
+以下命令只测 Git 服务。第一个参数是仓库数量（1–200），第二个是每个仓库的提交数（100–5,000）。测试会创建临时仓库，完成后自动清理。输出包括三轮批量状态刷新、累积查询和分页查询历史、首次打开提交以及切换文件的耗时。详见[测量条件与结果](validation.md)。
 
 ```sh
 cargo run --locked --manifest-path src-tauri/Cargo.toml --no-default-features --example benchmark -- 20 1000
 ```
 
-仅创建临时仓库和本地克隆，退出自动清理，不联网、不读取用户仓库。两个参数为仓库数（最多 200）和每仓库提交数（100–5,000）。输出三轮三并发状态刷新耗时、旧式累积历史与新式快照分页耗时、累计传输提交数。测试条件与本次结果见 [验证状态](validation.md)。
+## 构建安装包
 
-可选签名工作流见 [签名构建](release-signing.md)。签名流程仅手动触发，不改变默认 CI 的未签名产物。
+安装 Node.js 22.13+，用 npm 安装打包和格式检查工具。开发时 `npm run dev` 与 `npm run desktop` 都会直接打开原生窗口。
+
+```sh
+npm ci
+npm run format:check
+npm run check
+npm test
+npm run desktop:build -- --bundles app   # macOS
+npm run desktop:build -- --bundles nsis  # Windows
+```
+
+打包脚本先执行锁定依赖的 Cargo release 构建，再用 CLI 的 `bundle --no-binary-patching` 封装产物。macOS 默认使用本地临时签名，最低系统版本为 13.0。Windows 安装程序跳过 WebView2 安装。输出目录为 `src-tauri/target/release/bundle/`。
+
+[默认构建工作流](../.github/workflows/build.yml) 在两套系统上检查、测试并生成附件。正式证书签名和公证由[独立工作流](release-signing.md)手动触发。两套工作流都不会自动发布 GitHub Release。
+
+## 代码入口
+
+- [主窗口](../src-tauri/src/native/main.rs) 管理单实例、窗口状态、主题和关闭时仍在运行的操作。[后台任务](../src-tauri/src/native/jobs.rs) 把 Git 调用移出绘制线程，快速换文件时跳过过期的读取请求。
+- [仓库列表](../src-tauri/src/native/repos.rs) 和[批量操作](../src-tauri/src/native/operations.rs) 管理选择、分组、刷新和任务进度。各页签和弹窗分别在 [views.rs](../src-tauri/src/native/views.rs) 和 [dialogs.rs](../src-tauri/src/native/dialogs.rs)。
+- [提交历史](../src-tauri/src/native/history.rs) 根据真实的父提交排布连线。[差异解析](../src-tauri/src/native/diff.rs) 为两种布局共用一份文本，[差异视图](../src-tauri/src/native/preview.rs) 只绘制可见行。
+- [Git 服务](../src-tauri/src/service.rs) 协调共享 Git 目录的工作树、并发、同步和持久化。[Git 命令](../src-tauri/src/git.rs) 处理进程、输出上限、超时和错误。分页、扫描克隆、日志分别在 [history.rs](../src-tauri/src/history.rs)、[acquisition.rs](../src-tauri/src/acquisition.rs) 和 [journal.rs](../src-tauri/src/journal.rs)。

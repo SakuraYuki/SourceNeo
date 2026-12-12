@@ -8,7 +8,7 @@
 
 配置 Secrets：`APPLE_CERTIFICATE`（Developer ID Application 的 P12，Base64 编码）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`、`APPLE_ID`、`APPLE_PASSWORD`（应用专用密码）、`APPLE_TEAM_ID`。
 
-Tauri 导入证书并完成签名、公证，工作流随后执行 codesign、stapler 和 Gatekeeper 验证，验证成功才上传 `.app` 归档。应用专用密码和证书不应提交到仓库。参考 [Tauri macOS 签名文档](https://v2.tauri.app/distribute/sign/macos/)。
+打包时，Tauri CLI 为 Rust 可执行文件封装应用，导入证书并完成签名、公证。工作流随后执行 codesign、stapler 和 Gatekeeper 验证，验证成功才上传 `.app` 归档。本地构建默认用临时签名，无法代替 Developer ID 签名和公证。应用专用密码和证书不应提交到仓库。参考 [Tauri macOS 签名文档](https://v2.tauri.app/distribute/sign/macos/)。
 
 ## Windows
 

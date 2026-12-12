@@ -7,19 +7,24 @@ rust-version = "1.90"
 
 [lib]
 name = "sourceneo_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
 name = "sourceneo"
-path = "src/main.rs"
-required-features = ["desktop"]
+path = "src/native/main.rs"
+required-features = ["native"]
 
 [features]
-default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-clipboard-manager", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-window-state", "dep:objc2-foundation"]
+default = ["native"]
+native = [
+    "dep:cpui", "dep:chrono", "dep:dirs", "dep:similar",
+    "dep:muda", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:winresource", "dep:windows-sys",
+]
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false, optional = true }
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -30,14 +35,15 @@ dunce = "1"
 fs2 = "0.4"
 tempfile = "3"
 libc = "0.2"
-tauri = { version = "2", features = [], optional = true }
-tauri-plugin-dialog = { version = "2", optional = true }
-tauri-plugin-clipboard-manager = { version = "2", optional = true }
-tauri-plugin-single-instance = { version = "2", optional = true }
-tauri-plugin-window-state = { version = "2.5", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+dirs = { version = "7", optional = true }
+cpui = { version = "0.2.1", optional = true }
+similar = { version = "3", features = ["unicode"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSLocale"], optional = true }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSEvent", "NSWindow", "NSResponder", "NSGraphicsContext"], optional = true }
+muda = { version = "0.20", default-features = false, optional = true }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSGeometry", "NSString", "NSLocale"], optional = true }
 
 [profile.release]
 codegen-units = 1
