@@ -191,7 +191,7 @@ impl Desktop {
             ui.key(id, |ui| {
                 let t = ui.theme();
                 if !self.modal.error.is_empty() {
-                    ui.scroll().w_fill().max_h(116).children(|ui| {
+                    ui.scroll().w_fill().max_h(96).children(|ui| {
                         ui.text(&self.modal.error)
                             .text_color(t.danger)
                             .w_fill()
@@ -210,7 +210,7 @@ impl Desktop {
                     Dialog::Groups { name, old } => self.group_ui(ui, name, old),
                     Dialog::Confirm(action) => {
                         ui.text(action.message()).w_fill().selectable();
-                        ui.row().w_fill().gap(10).justify_end().children(|ui| {
+                        ui.row().w_fill().gap(6).justify_end().children(|ui| {
                             if ui.button("取消").disabled(self.modal.pending).clicked() {
                                 self.dismiss_confirm(action);
                             }
@@ -269,7 +269,7 @@ impl Desktop {
         if is_confirmation {
             ui.dialog(key).title(title).children(&mut body);
         } else {
-            ui.sheet(key).title(title).size(505).children(|ui| {
+            ui.sheet(key).title(title).size(480).children(|ui| {
                 body(ui);
             });
         }
@@ -453,7 +453,7 @@ impl Desktop {
         let t = ui.theme();
         let pending = self.modal.pending;
         let mut switch = None;
-        ui.row().w_fill().gap(8).children(|ui| {
+        ui.row().w_fill().gap(6).children(|ui| {
             ui.text_input(search)
                 .icon(IconName::Search)
                 .w_fill()
@@ -473,7 +473,7 @@ impl Desktop {
         } else if branches.is_empty() {
             empty(ui, IconName::GitBranch, "没有匹配的分支");
         } else {
-            ui.list(branches.len()).row_height(38).fill().show(|ui, i| {
+            ui.list(branches.len()).row_height(30).fill().show(|ui, i| {
                 let b = branches[i];
                 ui.row()
                     .fill()
@@ -488,12 +488,7 @@ impl Desktop {
                         })
                         .size(15)
                         .text_color(t.muted_foreground);
-                        ui.text(&b.name)
-                            .mono()
-                            .text_size(12)
-                            .w_fill()
-                            .truncate()
-                            .tooltip(&b.name);
+                        truncated(ui, &b.name, Font::mono(12.), t.foreground);
                         if b.current {
                             chip(ui, "当前", t.success);
                         } else {
@@ -527,7 +522,7 @@ impl Desktop {
         }
         ui.separator();
         section(ui, "从当前提交新建分支");
-        ui.row().w_fill().gap(8).children(|ui| {
+        ui.row().w_fill().gap(6).children(|ui| {
             ui.text_input(name)
                 .w_fill()
                 .placeholder("新分支名称")
@@ -578,7 +573,8 @@ impl Desktop {
 
     fn group_ui(&mut self, ui: &mut Ui<'_>, name: &mut String, old: &mut Option<String>) {
         let pending = self.modal.pending;
-        ui.row().w_fill().gap(8).children(|ui| {
+        let t = ui.theme();
+        ui.row().w_fill().gap(6).children(|ui| {
             let submit = ui
                 .text_input(name)
                 .placeholder("分组名称")
@@ -618,13 +614,13 @@ impl Desktop {
             .muted();
         ui.list(self.groups.len())
             .fill()
-            .row_height(42)
+            .row_height(30)
             .show(|ui, i| {
                 let group = self.groups[i].name.clone();
                 let count = self.groups[i].paths.len();
-                ui.row().fill().gap(8).children(|ui| {
-                    ui.icon(IconName::Folder).size(17);
-                    ui.text(&group).w_fill().truncate().tooltip(&group);
+                ui.row().fill().gap(6).children(|ui| {
+                    ui.icon(IconName::Folder).size(15);
+                    truncated(ui, &group, Font::ui(12.), t.foreground);
                     ui.badge(count);
                     if icon(ui, IconName::Edit, "重命名") && !pending {
                         *old = Some(group.clone());
@@ -702,7 +698,7 @@ impl Desktop {
                 }
             }
             1 => {
-                ui.row().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(6).children(|ui| {
                     ui.text("扫描深度").muted();
                     if ui
                         .select(
@@ -757,7 +753,7 @@ impl Desktop {
                     }
                 });
                 if let Some(result) = &a.scan {
-                    ui.row().w_fill().gap(8).children(|ui| {
+                    ui.row().w_fill().gap(6).children(|ui| {
                         ui.text(format!("找到 {} 个仓库", result.repos.len()))
                             .font_medium();
                         if result.truncated {
@@ -784,31 +780,26 @@ impl Desktop {
                         }
                     });
                     if !result.warnings.is_empty() {
-                        ui.scroll().w_fill().max_h(70).children(|ui| {
+                        ui.scroll().w_fill().max_h(60).children(|ui| {
                             ui.text(result.warnings.join("\n")).muted().selectable();
                         });
                     }
+                    let t = ui.theme();
                     ui.list(result.repos.len())
                         .fill()
-                        .row_height(46)
+                        .row_height(40)
                         .show(|ui, i| {
                             let r = &result.repos[i];
-                            ui.row().fill().gap(8).children(|ui| {
+                            ui.row().fill().gap(6).children(|ui| {
                                 let added = self.repos.iter().any(|p| p.path == r.path);
                                 if check_repo(ui, r, &a.selected, pending || added)
                                     && !a.selected.remove(&r.path)
                                 {
                                     a.selected.insert(r.path.clone());
                                 }
-                                ui.column().w_fill().gap(3).children(|ui| {
-                                    ui.text(&r.name).w_fill().truncate();
-                                    ui.text(&r.path)
-                                        .w_fill()
-                                        .truncate()
-                                        .mono()
-                                        .text_size(11)
-                                        .muted()
-                                        .tooltip(&r.path);
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    truncated(ui, &r.name, Font::ui(12.), t.foreground);
+                                    truncated(ui, &r.path, Font::mono(11.), t.muted_foreground);
                                 });
                                 if added {
                                     ui.badge("已添加");
@@ -843,7 +834,7 @@ impl Desktop {
                 ui.text("克隆只会写入新目录。认证使用系统 Git 的凭据助手或 SSH。取消或失败时，已写入的文件会保留。").muted();
                 ui.spacer();
                 if pending {
-                    ui.row().w_fill().gap(8).children(|ui| {
+                    ui.row().w_fill().gap(6).children(|ui| {
                         ui.spinner().size(16);
                         let cancelling = a.cancel_clone.load(Ordering::Relaxed);
                         ui.text(if cancelling {
@@ -923,7 +914,7 @@ impl Desktop {
         )
         .disabled(pending);
         ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().gap(14).children(|ui| match s.tab {
+            ui.column().w_fill().gap(8).children(|ui| match s.tab {
                 0 => self.appearance_ui(ui),
                 1 => s.network_ui(ui, pending),
                 _ => s.tools_ui(ui, pending),
@@ -1046,7 +1037,7 @@ impl Desktop {
         let t = ui.theme();
         let path = &repo.path;
         ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().gap(12).children(|ui| {
+            ui.column().w_fill().gap(8).children(|ui| {
                 if let Some(e) = self.failures.get(path) {
                     ui.text(e).text_color(t.danger).selectable();
                 }
@@ -1074,7 +1065,7 @@ impl Desktop {
                 }
                 section(ui, "仓库路径");
                 ui.text(path).w_fill().mono().selectable();
-                ui.row().w_fill().gap(8).children(|ui| {
+                ui.row().w_fill().gap(6).children(|ui| {
                     if ui.button("终端").icon(IconName::Terminal).clicked() {
                         self.tool(path.clone(), "terminal");
                     }
@@ -1114,20 +1105,29 @@ impl Desktop {
         }
         let t = ui.theme();
         let mut chosen = None;
+        let titles = repo_titles(self.repos.iter());
         ui.list(ids.len())
             .fill()
-            .estimated_row_height(75)
+            .estimated_row_height(56)
             .show(|ui, i| {
                 let repo = &self.repos[ids[i]];
+                let mut name_clicked = false;
                 let (_, row) = ui
                     .column()
                     .w_fill()
-                    .p(10)
-                    .gap(6)
+                    .p(6)
+                    .gap(4)
                     .hover(|s| s.bg(t.muted))
                     .children_with_response(|ui| {
                         ui.row().w_fill().gap(6).children(|ui| {
-                            ui.text(&repo.name).font_semibold().w_fill().truncate();
+                            name_clicked = repo_title(
+                                ui,
+                                repo,
+                                &titles,
+                                Font::ui(12.).weight(cpui::FontWeight::SEMIBOLD),
+                                t.foreground,
+                            )
+                            .clicked();
                             if let Some(status) = self.statuses.get(&repo.path) {
                                 chip(ui, status_label(status), status_color(t, status));
                             }
@@ -1145,7 +1145,7 @@ impl Desktop {
                                 .w_fill();
                         }
                     });
-                if row.clicked() {
+                if row.clicked() || name_clicked {
                     chosen = Some(repo.clone());
                 }
             });
@@ -1166,7 +1166,7 @@ impl Desktop {
         };
         let t = ui.theme();
         ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().gap(12).children(|ui| {
+            ui.column().w_fill().gap(8).children(|ui| {
                 ui.text("预览只读取本地记录。真正同步时会先抓取，再检查能否继续。")
                     .muted();
                 section(ui, "分支");
@@ -1188,7 +1188,7 @@ impl Desktop {
                 }
                 section(ui, "同步计划");
                 for (i, step) in p.steps.iter().enumerate() {
-                    ui.row().w_fill().gap(9).children(|ui| {
+                    ui.row().w_fill().gap(6).children(|ui| {
                         ui.badge(i + 1).primary();
                         ui.text(step).w_fill();
                     });
@@ -1241,9 +1241,14 @@ impl Desktop {
         });
         ui.progress(batch.completed() as f64 / batch.items.len() as f64)
             .w_fill();
+        let titles = repo_titles(
+            self.repos
+                .iter()
+                .chain(batch.items.iter().map(|item| &item.repo)),
+        );
         ui.list(batch.items.len())
             .fill()
-            .estimated_row_height(64)
+            .estimated_row_height(48)
             .show(|ui, i| {
                 let item = &batch.items[i];
                 let (label, color) = match item.outcome {
@@ -1254,13 +1259,10 @@ impl Desktop {
                     Outcome::Skipped => ("跳过", t.muted_foreground),
                     Outcome::Failed => ("失败", t.danger),
                 };
-                ui.column().w_fill().py(8).gap(5).children(|ui| {
-                    ui.row().w_fill().gap(8).children(|ui| {
+                ui.column().w_fill().py(5).gap(3).children(|ui| {
+                    ui.row().w_fill().gap(6).children(|ui| {
                         chip(ui, label, color);
-                        ui.text(&item.repo.name)
-                            .w_fill()
-                            .truncate()
-                            .tooltip(&item.repo.path);
+                        repo_title(ui, &item.repo, &titles, Font::ui(12.), t.foreground);
                         if let Some(op) = progress.iter().find(|p| p.path == item.repo.path) {
                             ui.text(format!(
                                 "{}  {:.1} 秒",
@@ -1286,7 +1288,7 @@ impl Desktop {
             });
         let retry = batch.retry();
         let can_stop = batch.items.iter().any(|i| i.outcome == Outcome::Queued);
-        ui.row().w_fill().gap(8).justify_end().children(|ui| {
+        ui.row().w_fill().gap(6).justify_end().children(|ui| {
             if can_stop && ui.button("停止排队").clicked() {
                 self.confirm(Confirm::Stop);
             }
@@ -1301,7 +1303,7 @@ impl Desktop {
 }
 
 fn choose_path(ui: &mut Ui<'_>, path: &mut String, key: &str, folder: bool, disabled: bool) {
-    ui.row().w_fill().gap(8).children(|ui| {
+    ui.row().w_fill().gap(6).children(|ui| {
         ui.text_input(path)
             .aria_label(if folder {
                 "输入目录路径"
@@ -1375,7 +1377,7 @@ impl Settings {
             .filter(|h| !h.is_empty())
             .collect();
         if !hosts.is_empty() {
-            ui.flow().w_fill().gap(6).children(|ui| {
+            ui.flow().w_fill().gap(4).children(|ui| {
                 for (index, h) in hosts.iter().enumerate() {
                     if ui
                         .button(h)
@@ -1391,7 +1393,7 @@ impl Settings {
             });
         }
         let mut add = false;
-        ui.row().w_fill().gap(8).children(|ui| {
+        ui.row().w_fill().gap(6).children(|ui| {
             add = ui
                 .text_input(&mut self.domain)
                 .w_fill()
@@ -1461,7 +1463,7 @@ impl Settings {
             section(ui, label);
             choose_path(ui, path, kind, false, pending);
             if let Some(options) = options {
-                ui.flow().w_fill().gap(6).children(|ui| {
+                ui.flow().w_fill().gap(4).children(|ui| {
                     for item in options {
                         let text = if item.is_default {
                             format!("{} · 默认", item.name)
@@ -1474,7 +1476,7 @@ impl Settings {
                             .button(text)
                             .small()
                             .disabled(pending)
-                            .tooltip(&item.path)
+                            .aria_description(&item.path)
                             .clicked()
                         {
                             path.clone_from(&item.path);

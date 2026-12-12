@@ -1,6 +1,8 @@
 use super::*;
 use dialogs::Confirm;
 
+const ROW_HEIGHT: f32 = 30.;
+
 #[derive(Debug, Hash, PartialEq, Eq, Clone)]
 pub enum Group {
     Pinned,
@@ -46,6 +48,126 @@ fn check(ui: &mut Ui<'_>, yes: bool, partial: bool, label: &str, disabled: bool)
         .indeterminate(partial)
         .disabled(disabled)
         .changed()
+}
+
+fn draw_repo(
+    p: &mut Painter<'_>,
+    (repo, display): (&Repo, &str),
+    stat: Option<&RepoStatus>,
+    selected: bool,
+    linked: bool,
+    (label, fg): (&str, Color),
+    pointer: Option<(f32, f32)>,
+) -> Option<String> {
+    let t = *p.theme();
+    let (w, h) = p.size();
+    let row = p.response();
+    let hover_x = pointer
+        .filter(|_| row.hovered())
+        .map(|(x, _)| x - row.rect().x);
+    let mut hidden = Vec::new();
+    let hidden_changes;
+    let mut hidden_branch = None;
+    let title = Font::ui(13.).weight(cpui::FontWeight(530));
+    let small = Font::ui(11.5);
+    let muted = t.muted_foreground;
+    let center = h / 2.;
+    let ink = if selected { t.accent } else { t.foreground };
+    let flags = [
+        (repo.pinned, IconName::Pin),
+        (repo.sync_disabled, IconName::Lock),
+        (linked, IconName::Worktree),
+    ];
+    let markers = flags.iter().filter(|(show, _)| *show).count() as f32 * 15.;
+
+    // Keep the status at the right edge. Share what's left between
+    // the name and branch, lending unused space to a long name.
+    let status = fit(p, small, label, w * 0.40);
+    let x = w - p.measure(small, &status);
+    let over_status = hover_x.is_some_and(|px| px >= x - 9.);
+    if over_status && status != label {
+        hidden.push(label);
+    }
+    p.rounded(Rect::new(x - 9., center - 2.5, 5., 5.), 2.5, fg);
+    p.text(small, (x, center - 8.), status, fg);
+    let mut right = x - 17.;
+    if let Some(s) = stat {
+        if s.changed > 0 && s.kind != StatusKind::Attention {
+            let changes = format!("{} M", s.changed);
+            let width = p.measure(small, &changes);
+            if right - width - markers >= 86. {
+                right -= width;
+                p.text(small, (right, center - 8.), changes, t.warning);
+                right -= 7.;
+            } else if over_status {
+                hidden_changes = format!("{} 项改动", s.changed);
+                hidden.push(&hidden_changes);
+            }
+        }
+        let space = right - 20. - markers;
+        let show_icon = space >= 130.;
+        let gap = if show_icon { 22. } else { 6. };
+        let name_width = p.measure(title, display).min((space * 0.58).max(46.));
+        let limit = (space - name_width - gap).min(if w > 500. { 220. } else { 96. });
+        if !s.branch.is_empty() && limit >= 25. {
+            let branch = fit(p, small, &s.branch, limit);
+            let end = right;
+            right -= p.measure(small, &branch);
+            if branch != s.branch && hover_x.is_some_and(|px| (right..end).contains(&px)) {
+                hidden.push(&s.branch);
+            }
+            p.text(small, (right, center - 8.), branch, muted);
+            if show_icon {
+                p.icon(
+                    IconName::GitBranch,
+                    Rect::new(right - 15., center - 6., 12., 12.),
+                    muted,
+                );
+            }
+            right -= gap;
+        } else if !s.branch.is_empty() {
+            hidden_branch = Some(s.branch.as_str());
+        }
+    }
+    p.icon(
+        if selected {
+            IconName::FolderOpen
+        } else {
+            IconName::Folder
+        },
+        Rect::new(0., center - 7.5, 15., 15.),
+        if selected { t.accent } else { muted },
+    );
+    let name = fit(p, title, display, right - 20. - markers);
+    let mut x = 20. + p.measure(title, &name);
+    if hover_x.is_some_and(|px| px < x) {
+        if name != display {
+            hidden.push(if display == repo.name {
+                display
+            } else {
+                &repo.path
+            });
+        }
+        if let Some(branch) = hidden_branch {
+            hidden.push(branch);
+        }
+    }
+    p.text(title, (20., center - 9.), name, ink);
+    for (show, glyph) in flags {
+        if show {
+            p.icon(
+                glyph,
+                Rect::new(x + 3., center - 6., 12., 12.),
+                if glyph == IconName::Lock {
+                    t.warning
+                } else {
+                    muted
+                },
+            );
+            x += 15.;
+        }
+    }
+    (!hidden.is_empty()).then(|| hidden.join("\n"))
 }
 
 impl Desktop {
@@ -480,7 +602,34 @@ impl Desktop {
         }
     }
 
-    pub fn repo_panel(&mut self, ui: &mut Ui<'_>) {
+    fn repo_search(&mut self, ui: &mut Ui<'_>) {
+        ui.text_input(&mut self.search)
+            .icon(IconName::Search)
+            .aria_label("搜索仓库")
+            .clearable()
+            .w_fill()
+            .placeholder("搜索仓库、路径或分支");
+        let trigger = ui
+            .button("筛选")
+            .icon(IconName::Filter)
+            .icon_only()
+            .when(self.filter == Filter::All, |b| b.ghost())
+            .tooltip("筛选仓库")
+            .response();
+        ui.dropdown_menu(&trigger).children(|ui| {
+            for (f, name) in [
+                (Filter::All, "全部仓库"),
+                (Filter::Attention, "需关注"),
+                (Filter::Changes, "有未提交改动"),
+            ] {
+                if ui.menu_item(name).checked(self.filter == f).clicked() {
+                    self.filter = f;
+                }
+            }
+        });
+    }
+
+    pub fn repo_panel(&mut self, ui: &mut Ui<'_>, stacked: bool) {
         // The modifier may be released between pointer down and the click,
         // or between a key event and the redraw that consumes it.
         let input = ui.input();
@@ -492,12 +641,21 @@ impl Desktop {
             || input.shortcuts.contains(&Shortcut::new(Key::Space).shift())
             || input.shortcuts.contains(&Shortcut::new(Key::Enter).shift());
         let t = ui.theme();
-        let bg = t.background.mix(t.muted, 0.7);
+        let bg = t.background;
+        let shade = |light, dark| Color::hex(if t.is_dark() { dark } else { light });
+        let group_bg = shade(0xe6eaf0, 0x303747);
+        let hover_bg = shade(0xf0f5fc, 0x252e40);
+        let selected_bg = shade(0xdfeafc, 0x2b4268);
+        let narrow = ui.available_width() < 310.;
         ui.column().fill().bg(bg).children(|ui| {
-            ui.row().w_fill().h(45).px(12).gap(4).children(|ui| {
-                ui.text("本地仓库").font_semibold().text_size(14);
+            ui.row().w_fill().h(32).px(8).gap(4).children(|ui| {
+                ui.text("本地仓库").font_semibold().text_size(13);
                 ui.badge(self.repos.len());
-                ui.spacer();
+                if stacked {
+                    self.repo_search(ui);
+                } else {
+                    ui.spacer();
+                }
                 if icon(ui, IconName::Folders, "管理分组") {
                     self.open(Dialog::groups());
                 }
@@ -505,32 +663,14 @@ impl Desktop {
                     self.open(Dialog::add());
                 }
             });
-            ui.row().w_fill().px(11).gap(5).children(|ui| {
-                ui.text_input(&mut self.search)
-                    .icon(IconName::Search)
-                    .aria_label("搜索仓库")
-                    .clearable()
+            if !stacked {
+                ui.row()
                     .w_fill()
-                    .placeholder("搜索仓库、路径或分支");
-                let trigger = ui
-                    .button("筛选")
-                    .icon(IconName::Filter)
-                    .icon_only()
-                    .when(self.filter == Filter::All, |b| b.ghost())
-                    .tooltip("筛选仓库")
-                    .response();
-                ui.dropdown_menu(&trigger).children(|ui| {
-                    for (f, name) in [
-                        (Filter::All, "全部仓库"),
-                        (Filter::Attention, "需关注"),
-                        (Filter::Changes, "有未提交改动"),
-                    ] {
-                        if ui.menu_item(name).checked(self.filter == f).clicked() {
-                            self.filter = f;
-                        }
-                    }
-                });
-            });
+                    .h(32)
+                    .px(8)
+                    .gap(4)
+                    .children(|ui| self.repo_search(ui));
+            }
             let rows = self.entries();
             let mut visible: Vec<_> = rows
                 .iter()
@@ -544,7 +684,7 @@ impl Desktop {
                 .collect();
             visible.sort_unstable();
             visible.dedup();
-            ui.row().w_fill().h(36).px(13).gap(5).children(|ui| {
+            ui.row().w_fill().h(30).px(8).gap(4).children(|ui| {
                 self.group_check(ui, &visible, "选择当前可见的仓库");
                 if self.checked.is_empty() {
                     ui.text(format_args!("{} 个可见", visible.len()))
@@ -598,6 +738,12 @@ impl Desktop {
                 empty(ui, IconName::Search, "没有符合条件的仓库");
                 return;
             }
+            let repo_padding = match rows.first() {
+                Some(Entry::Heading(..)) if narrow => 12,
+                Some(Entry::Heading(..)) => 16,
+                _ => 8,
+            };
+            let titles = repo_titles(self.repos.iter());
             let common: HashSet<String> = {
                 let mut seen = HashSet::new();
                 self.repos
@@ -608,24 +754,30 @@ impl Desktop {
             };
             ui.list(rows.len())
                 .fill()
-                .estimated_row_height(44)
+                .row_height(ROW_HEIGHT)
                 .show(|ui, i| match &rows[i] {
                     Entry::Heading(group, ids) => {
                         let collapsed = self.collapsed.contains(group);
                         let drop = ui.is_dragging() && *group != Group::Pinned;
-                        let (_, line) = ui
+                        let (name_clicked, line) = ui
                             .row()
                             .w_fill()
-                            .h(31)
-                            .px(13)
-                            .gap(5)
+                            .h(ROW_HEIGHT)
+                            .px(8)
+                            .gap(4)
                             .bg(if drop {
-                                t.muted.mix(t.accent, 0.15)
+                                group_bg.mix(t.accent, 0.15)
                             } else {
-                                t.muted
+                                group_bg
                             })
-                            .hover(|s| s.bg(t.secondary))
+                            .hover(|s| s.bg(group_bg.mix(t.accent, if drop { 0.25 } else { 0.06 })))
                             .children_with_response(|ui| {
+                                ui.row()
+                                    .absolute()
+                                    .inset_x(0)
+                                    .bottom(0)
+                                    .h(1)
+                                    .bg(group_bg.mix(t.foreground, 0.10));
                                 self.group_check(ui, ids, group.name());
                                 ui.icon(if collapsed {
                                     IconName::ChevronRight
@@ -636,14 +788,16 @@ impl Desktop {
                                 if *group == Group::Pinned {
                                     ui.icon(IconName::Pin).size(13);
                                 }
-                                ui.text(group.name())
-                                    .font_semibold()
-                                    .text_size(12)
-                                    .w_fill()
-                                    .truncate();
+                                let name = truncated(
+                                    ui,
+                                    group.name(),
+                                    Font::ui(12.).weight(cpui::FontWeight::BOLD),
+                                    t.foreground,
+                                );
                                 ui.text(ids.len()).text_size(11).muted();
+                                name.clicked()
                             });
-                        if line.clicked() && !self.collapsed.remove(group) {
+                        if (line.clicked() || name_clicked) && !self.collapsed.remove(group) {
                             self.collapsed.insert(group.clone());
                         }
                         if drop {
@@ -657,25 +811,32 @@ impl Desktop {
                     }
                     Entry::Repo(group, index) => {
                         let repo = self.repos[*index].clone();
+                        let display = titles.get(&repo.path).unwrap_or(&repo.name);
                         let selected = repo.path == self.selected;
                         let checked = self.checked.contains(&repo.path);
                         let color = if selected {
-                            bg.mix(t.accent, 0.13)
+                            selected_bg
                         } else if checked {
-                            bg.mix(t.accent, 0.06)
+                            bg.mix(selected_bg, 0.55)
                         } else {
                             bg
+                        };
+                        let hover = if selected || checked {
+                            color.mix(t.accent, 0.055)
+                        } else {
+                            hover_bg
                         };
                         ui.key((group, &repo.path), |ui| {
                             ui.row()
                                 .w_fill()
-                                .h(49)
-                                .px(13)
-                                .gap(5)
+                                .h(ROW_HEIGHT)
+                                .pl(repo_padding)
+                                .pr(4)
+                                .gap(4)
                                 .bg(color)
-                                .hover(|s| s.bg(color.mix(t.accent, 0.055)))
+                                .hover(|s| s.bg(hover))
                                 .children(|ui| {
-                                    if check(ui, checked, false, &repo.name, false) {
+                                    if check(ui, checked, false, display, false) {
                                         self.toggle(&rows, i, extend);
                                     }
                                     let stat = self.statuses.get(&repo.path);
@@ -686,7 +847,19 @@ impl Desktop {
                                     } else if fail.is_some() {
                                         "读取失败".into()
                                     } else {
-                                        stat.map(status_label).unwrap_or_else(|| "读取中".into())
+                                        match stat {
+                                            Some(s) if narrow && s.kind == StatusKind::Ahead => {
+                                                format!("↑{}", s.ahead)
+                                            }
+                                            Some(s) if narrow && s.kind == StatusKind::Behind => {
+                                                format!("↓{}", s.behind)
+                                            }
+                                            Some(s) if narrow && s.kind == StatusKind::Diverged => {
+                                                format!("↑{} ↓{}", s.ahead, s.behind)
+                                            }
+                                            Some(s) => status_label(s),
+                                            None => "读取中".into(),
+                                        }
                                     };
                                     let fg = if fail.is_some() {
                                         t.danger
@@ -694,92 +867,26 @@ impl Desktop {
                                         stat.map(|s| status_color(t, s))
                                             .unwrap_or(t.muted_foreground)
                                     };
+                                    let pointer = ui.pointer();
+                                    let mut tooltip = None;
                                     let row = ui
-                                        .canvas(Sizing::FILL, 49)
+                                        .canvas(Sizing::FILL, ROW_HEIGHT)
                                         .focusable()
                                         .keys(&[Key::Enter, Key::Space])
-                                        .aria_label(format_args!("{} {label}", repo.name))
+                                        .aria_label(format_args!("{display} {label}"))
                                         .paint(|p| {
-                                            let (w, _) = p.size();
-                                            let title = Font::ui(13.).weight(cpui::FontWeight(570));
-                                            let mut right = w;
-                                            for (show, glyph) in [
-                                                (repo.sync_disabled, IconName::Lock),
-                                                (repo.pinned, IconName::Pin),
-                                                (
-                                                    common.contains(&repo.common_dir),
-                                                    IconName::Worktree,
-                                                ),
-                                            ] {
-                                                if show {
-                                                    right -= 17.;
-                                                    p.icon(
-                                                        glyph,
-                                                        Rect::new(right, 8., 13., 13.),
-                                                        t.muted_foreground,
-                                                    );
-                                                }
-                                            }
-                                            p.icon(
-                                                if selected {
-                                                    IconName::FolderOpen
-                                                } else {
-                                                    IconName::Folder
-                                                },
-                                                Rect::new(1., 7., 16., 16.),
-                                                if selected {
-                                                    t.accent
-                                                } else {
-                                                    t.muted_foreground
-                                                },
+                                            tooltip = draw_repo(
+                                                p,
+                                                (&repo, display),
+                                                stat,
+                                                selected,
+                                                common.contains(&repo.common_dir),
+                                                (&label, fg),
+                                                pointer,
                                             );
-                                            p.text(
-                                                title,
-                                                (23., 6.),
-                                                fit(p, title, &repo.name, right - 28.),
-                                                if selected { t.accent } else { t.foreground },
-                                            );
-                                            let small = Font::ui(11.5);
-                                            let x = w - p.measure(small, &label);
-                                            p.rounded(Rect::new(x - 10., 31., 5., 5.), 2.5, fg);
-                                            p.text(small, (x, 26.), &label, fg);
-                                            if let Some(s) = stat {
-                                                let suffix = if s.changed > 0
-                                                    && s.kind != StatusKind::Attention
-                                                {
-                                                    format!("  ·  {} M", s.changed)
-                                                } else {
-                                                    String::new()
-                                                };
-                                                p.icon(
-                                                    IconName::GitBranch,
-                                                    Rect::new(2., 27., 13., 13.),
-                                                    t.muted_foreground,
-                                                );
-                                                p.text(
-                                                    small,
-                                                    (23., 26.),
-                                                    fit(
-                                                        p,
-                                                        small,
-                                                        &format!("{}{suffix}", s.branch),
-                                                        x - 40.,
-                                                    ),
-                                                    t.muted_foreground,
-                                                );
-                                            }
                                         });
-                                    if row.hovered() {
-                                        ui.tooltip(
-                                            &row,
-                                            format_args!(
-                                                "{}\n{}",
-                                                repo.path,
-                                                fail.map(String::as_str)
-                                                    .or_else(|| stat.map(|s| s.message.as_str()))
-                                                    .unwrap_or("")
-                                            ),
-                                        );
+                                    if let Some(tooltip) = tooltip {
+                                        ui.tooltip(&row, tooltip);
                                     }
                                     if !self.groups.is_empty() {
                                         ui.drag_source(&row, || self.move_paths(&repo));
