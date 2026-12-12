@@ -974,6 +974,17 @@ fn commit_pair(repo: &Repo, hash: &str) -> Result<(String, Option<String>)> {
     Ok((oid, parent))
 }
 
+pub(crate) fn patch_options(expanded: bool) -> Vec<&'static str> {
+    let mut options = vec!["--patch", "--src-prefix=a/", "--dst-prefix=b/"];
+    if expanded {
+        options.push("--unified=100000");
+    } else {
+        // Keep four lines around each change and avoid folding a single line.
+        options.extend(["--unified=4", "--inter-hunk-context=1"]);
+    }
+    options
+}
+
 pub(crate) fn tree_diff(
     repo: &Repo,
     hash: &str,
@@ -1187,14 +1198,15 @@ pub(crate) fn stash_changes_at(
 }
 
 pub fn stash_diff(repo: &Repo, reference: &str, path: &str) -> Result<String> {
-    stash_diff_at(repo, reference, path, None)
+    stash_patch_at(repo, reference, path, None, false)
 }
 
-pub(crate) fn stash_diff_at(
+pub(crate) fn stash_patch_at(
     repo: &Repo,
     reference: &str,
     path: &str,
     expected: Option<&str>,
+    expanded: bool,
 ) -> Result<String> {
     let oid = preview_stash(repo, reference, expected)?;
     if path.is_empty() || path.contains('\0') {
@@ -1208,7 +1220,7 @@ pub(crate) fn stash_diff_at(
     let mut paths = vec![path];
     paths.extend(file.old_path.as_deref());
     let (base, untracked) = stash_parents(repo, &oid)?;
-    let options = ["--patch", "--src-prefix=a/", "--dst-prefix=b/"];
+    let options = patch_options(expanded);
     let mut patch = tree_diff(repo, &oid, Some(&base), &options, &paths)?;
     // A rename can span a deletion in the tracked tree and an addition in the untracked tree.
     if let Some(untracked) = untracked.filter(|_| patch.is_empty() || file.old_path.is_some()) {
@@ -1247,20 +1259,20 @@ pub(crate) fn commit_patch(
     if let Some(old) = &file.old_path {
         paths.push(old);
     }
-    let mut options = vec!["--patch", "--src-prefix=a/", "--dst-prefix=b/"];
-    if expanded {
-        options.push("--unified=100000");
-    }
     tree_diff(
         repo,
         &changes.hash,
         changes.parent.as_deref(),
-        &options,
+        &patch_options(expanded),
         &paths,
     )
 }
 
 pub fn working_diff(repo: &Repo, path: &str, side: &str) -> Result<String> {
+    working_patch(repo, path, side, false)
+}
+
+pub(crate) fn working_patch(repo: &Repo, path: &str, side: &str, expanded: bool) -> Result<String> {
     if !matches!(side, "staged" | "unstaged" | "untracked") {
         return Err(GitError::new("path", "无效的差异类型"));
     }
@@ -1341,10 +1353,8 @@ pub fn working_diff(repo: &Repo, path: &str, side: &str) -> Result<String> {
             "--no-color",
             "--no-relative",
             "--find-renames",
-            "--patch",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
         ];
+        args.extend(patch_options(expanded));
         if side == "staged" {
             args.push("--cached");
         }

@@ -6,6 +6,7 @@
   "bundle": {
     "active": true,
     "targets": ["app", "nsis"],
+    "resources": ["licenses/Winc-LICENSE.txt", "licenses/Winc-NOTICE.txt"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

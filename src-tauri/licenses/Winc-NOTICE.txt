@@ -1,0 +1,10 @@
+Winc v0.1.970
+Copyright 2026 Chenyme and DEEIX AI
+
+Website: https://winc.si
+Source: https://github.com/DEEIX-AI/Winc/tree/v0.1.970
+License: Apache License, Version 2.0 (see Winc-LICENSE.txt)
+
+SourceNeo adapts the split diff layout, scroll mapping, folds, colors and
+connectors from winc-editor/src/diff_view.rs and winc-app/src/{app/diff.rs,
+view/diff.rs,theme.rs} for CPUI, Git unified patches and virtualized rows.

@@ -548,8 +548,18 @@ impl Service {
         file: &str,
         expected: Option<&str>,
     ) -> Result<String> {
+        self.stash_patch_at(path, reference, file, expected, false)
+    }
+    pub fn stash_patch_at(
+        &self,
+        path: &str,
+        reference: &str,
+        file: &str,
+        expected: Option<&str>,
+        expanded: bool,
+    ) -> Result<String> {
         self.with_repo(path, Access::ReadOnly, |repo| {
-            git::stash_diff_at(repo, reference, file, expected)
+            git::stash_patch_at(repo, reference, file, expected, expanded)
         })
     }
     pub fn drop_stash(&self, path: &str, reference: &str, hash: &str) -> Result<()> {
@@ -564,8 +574,17 @@ impl Service {
         self.with_repo(path, Access::ReadOnly, git::working_changes)
     }
     pub fn working_diff(&self, path: &str, file: &str, side: &str) -> Result<String> {
+        self.working_patch(path, file, side, false)
+    }
+    pub fn working_patch(
+        &self,
+        path: &str,
+        file: &str,
+        side: &str,
+        expanded: bool,
+    ) -> Result<String> {
         self.with_repo(path, Access::ReadOnly, |repo| {
-            git::working_diff(repo, file, side)
+            git::working_patch(repo, file, side, expanded)
         })
     }
     pub fn fetch_remotes(&self, path: &str) -> Result<Vec<String>> {
@@ -787,6 +806,16 @@ impl Service {
         self.with_repo(path, Access::ReadOnly, crate::history::compare)
     }
     pub fn compare_diff(&self, path: &str, head: &str, target: &str, file: &str) -> Result<String> {
+        self.compare_patch(path, head, target, file, false)
+    }
+    pub fn compare_patch(
+        &self,
+        path: &str,
+        head: &str,
+        target: &str,
+        file: &str,
+        expanded: bool,
+    ) -> Result<String> {
         self.with_repo(path, Access::ReadOnly, |repo| {
             for oid in [head, target] {
                 if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -812,7 +841,7 @@ impl Service {
                 repo,
                 head,
                 Some(target),
-                &["--patch", "--src-prefix=a/", "--dst-prefix=b/"],
+                &git::patch_options(expanded),
                 &paths,
             )
         })

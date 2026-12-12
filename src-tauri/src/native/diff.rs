@@ -1,6 +1,8 @@
 //! Parse Git's unified patch once, on the worker. Both layouts refer to the
 //! same lines, so toggling the view never calls Git or redoes the word diff.
+mod split;
 use similar::{ChangeTag, TextDiff};
+pub use split::{Block, Fold, Row, Split, Tone};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -23,12 +25,22 @@ pub struct Line {
     pub marks: Vec<Range<usize>>,
 }
 
+impl Line {
+    // Git localizes the text after the backslash. The marker belongs to
+    // the preceding line, even when it separates the two halves of an edit.
+    fn newline_note(&self) -> bool {
+        self.kind == Kind::Note && self.text.starts_with("\\ ")
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Patch {
     pub raw: String,
     pub lines: Vec<Line>,
-    pub pairs: Vec<[Option<usize>; 2]>,
-    pub hunks: Vec<[usize; 2]>,
+    pub split: Split,
+    pub folds: Vec<Fold>,
+    pub limited: bool,
+    pub largest_number: usize,
     pub added: usize,
     pub clipped: bool,
     pub removed: usize,
@@ -56,15 +68,18 @@ fn hunk(line: &str) -> Option<(usize, usize)> {
 impl Patch {
     pub fn line_index(&self, row: usize, side: usize, split: bool) -> Option<usize> {
         if split {
-            self.pairs[row][side]
+            match self.split.rows[side].get(row)? {
+                Row::Code(index) => Some(*index),
+                Row::Fold(_) => None,
+            }
         } else {
-            Some(row)
+            (row < self.lines.len()).then_some(row)
         }
     }
 
     pub fn parse(raw: String, plain: bool) -> Self {
         let mut result = Self::default();
-        let mut numbers = None;
+        let mut numbers: Option<(usize, usize)> = None;
         let mut header = false;
         // A patch can contain millions of empty lines even below the process
         // byte limit. Keep the original for copying, bound the display model.
@@ -85,6 +100,16 @@ impl Patch {
                 continue;
             } else if let Some((a, b)) = hunk(line) {
                 header = false;
+                let first = numbers.map_or(1, |(_, next)| next);
+                if b > first {
+                    let index = result.lines.len();
+                    result.folds.push(Fold {
+                        lines: index..index + 1,
+                        first,
+                        count: b - first,
+                        open: false,
+                    });
+                }
                 numbers = Some((a, b));
                 (Kind::Hunk, None, None, line)
             } else if header
@@ -129,6 +154,7 @@ impl Patch {
             } else {
                 text.to_owned()
             };
+            result.largest_number = result.largest_number.max(old.max(new).unwrap_or(0));
             result.lines.push(Line {
                 kind,
                 old,
@@ -137,24 +163,87 @@ impl Patch {
                 marks: Vec::new(),
             });
             if truncated {
+                result.limited = true;
                 break;
             }
         }
-        result.align();
+        result.highlight();
+        result.reflow();
         result.raw = raw;
         result
     }
 
-    fn align(&mut self) {
+    pub fn reflow(&mut self) {
+        self.split = Split::build(&self.lines, &self.folds);
+    }
+
+    pub fn load_context(&mut self, only: Option<usize>) {
+        self.folds = Fold::from_context(&self.lines, only);
+        self.reflow();
+    }
+
+    pub fn row_index(&self, row: Row) -> usize {
+        match row {
+            Row::Code(i) => i,
+            Row::Fold(id) => self.folds[id].lines.start,
+        }
+    }
+
+    pub fn split_position(&self, index: usize) -> usize {
+        // A header can precede a pure deletion. Its right column may not
+        // have a line until after the entire block.
+        let side = match self.lines[index].kind {
+            Kind::Delete => 0,
+            Kind::Note
+                if self.lines[index].newline_note()
+                    && index > 0
+                    && self.lines[index - 1].kind == Kind::Delete =>
+            {
+                0
+            }
+            Kind::Hunk
+                if self
+                    .lines
+                    .get(index + 1)
+                    .is_some_and(|l| l.kind == Kind::Delete) =>
+            {
+                0
+            }
+            _ => 1,
+        };
+        let rows = &self.split.rows[side];
+        let mut row = rows.partition_point(|&row| self.row_index(row) < index);
+        if let Some(Row::Fold(id)) = row.checked_sub(1).and_then(|i| rows.get(i)) {
+            if !self.folds[*id].open && self.folds[*id].lines.contains(&index) {
+                row -= 1;
+            }
+        }
+        self.split.position_of(side, row)
+    }
+
+    pub fn unified_position(&self, pos: usize) -> usize {
+        let [left, right] = self.split.rows_at(pos);
+        let i = self
+            .split
+            .blocks
+            .partition_point(|b| b.position + b.len() <= pos);
+        let right_longer = self
+            .split
+            .blocks
+            .get(i)
+            .is_some_and(|b| b.position <= pos && b.sides[1].len() > b.sides[0].len());
+        let a = self.split.rows[0].get(left);
+        let b = self.split.rows[1].get(right);
+        let row = if right_longer { b.or(a) } else { a.or(b) };
+        row.map_or(0, |&r| self.row_index(r))
+    }
+
+    fn highlight(&mut self) {
         let deadline = Instant::now() + Duration::from_millis(40);
         let mut row = 0;
         while row < self.lines.len() {
             let kind = self.lines[row].kind;
             if !matches!(kind, Kind::Add | Kind::Delete) {
-                if kind == Kind::Hunk {
-                    self.hunks.push([row, self.pairs.len()]);
-                }
-                self.pairs.push([Some(row), Some(row)]);
                 row += 1;
                 continue;
             }
@@ -163,6 +252,9 @@ impl Patch {
                 row += 1;
             }
             let split = row;
+            if self.lines.get(row).is_some_and(Line::newline_note) {
+                row += 1;
+            }
             let mut new = row;
             while row < self.lines.len() && self.lines[row].kind == Kind::Add {
                 row += 1;
@@ -180,17 +272,12 @@ impl Patch {
                         &self.lines[longer..=longer + extra],
                         deadline,
                     );
-                    for _ in 0..skip {
-                        if left > right {
-                            self.pairs.push([Some(old), None]);
-                            old += 1;
-                        } else {
-                            self.pairs.push([None, Some(new)]);
-                            new += 1;
-                        }
+                    if left > right {
+                        old += skip;
+                    } else {
+                        new += skip;
                     }
                 }
-                self.pairs.push([Some(old), Some(new)]);
                 if Instant::now() < deadline {
                     let (before, after) = self.lines.split_at_mut(new);
                     mark_words(&mut before[old], &mut after[0], deadline);
@@ -198,8 +285,6 @@ impl Patch {
                 old += 1;
                 new += 1;
             }
-            self.pairs.extend((old..split).map(|i| [Some(i), None]));
-            self.pairs.extend((new..row).map(|i| [None, Some(i)]));
         }
     }
 }
@@ -268,9 +353,13 @@ mod tests {
     #[test]
     fn aligns_changes_and_tracks_separate_line_numbers() {
         let patch = Patch::parse("diff --git a/a b/a\nindex 1..2\n--- a/a\n+++ b/a\n@@ -9,3 +9,2 @@ fn run\n keep\n-let foo = 12;\n-delete\n+let foo = 98;\n@@ -80 +79 @@\n--- code\n+++ code\n\\ No newline at end of file".into(), false);
-        assert_eq!(patch.hunks, [[0, 0], [5, 4]]);
-        assert_eq!(patch.pairs[2], [Some(2), Some(4)]);
-        assert_eq!(patch.pairs[3], [Some(3), None]);
+        assert_eq!(patch.split.changes.len(), 2);
+        assert_eq!(patch.split.change(0).sides, [2..4, 2..3]);
+        assert_eq!(patch.split.change(1).sides, [5..6, 4..6]);
+        assert_eq!(patch.split.rows[1][5], Row::Code(8));
+        assert_eq!(patch.split.rows[0].last(), Some(&Row::Code(6)));
+        assert_eq!(patch.split.rows[1][3], Row::Fold(1));
+        assert_eq!(patch.folds[1].count, 68);
         assert_eq!(patch.lines[2].marks, vec![10..12]);
         assert_eq!(patch.lines[4].new, Some(10));
         assert_eq!(patch.lines[6].old, Some(80));
@@ -280,9 +369,57 @@ mod tests {
     }
 
     #[test]
+    fn keeps_missing_newline_notes_on_their_own_side_of_one_edit() {
+        for new_note in ["", "\n\\ No newline at end of file"] {
+            let raw = format!(
+                "@@ -1 +1 @@\n-let n = 10;\n\\ No newline at end of file\n+let n = 20;{new_note}"
+            );
+            let patch = Patch::parse(raw.clone(), false);
+            assert_eq!(patch.split.changes.len(), 1);
+            assert_eq!(patch.split.change(0).tone, Tone::Modify);
+            assert_eq!(patch.split.rows[0], [Row::Code(1), Row::Code(2)]);
+            assert_eq!(patch.split.rows[1][0], Row::Code(3));
+            assert_eq!(
+                patch.split.rows[1].len(),
+                1 + usize::from(!new_note.is_empty())
+            );
+            assert_eq!(patch.split_position(2), 1);
+            for (line, word) in [(&patch.lines[1], "10"), (&patch.lines[3], "20")] {
+                assert_eq!(line.marks.len(), 1);
+                assert_eq!(&line.text[line.marks[0].clone()], word);
+            }
+            assert_eq!(patch.raw, raw);
+        }
+    }
+
+    #[test]
+    fn scrolls_through_long_one_sided_edits_and_rejoins_the_context() {
+        let raw = format!(
+            "@@ -1,122 +1,82 @@\n{} middle\n{} end",
+            "-old\n".repeat(120),
+            "+new\n".repeat(80)
+        );
+        let patch = Patch::parse(raw, false);
+        let view = &patch.split;
+        assert_eq!(view.len, 202);
+        assert_eq!(view.tops(0, 20), [0, 0]);
+        assert_eq!(view.tops(60, 20), [60, 0]);
+        assert_eq!(view.tops(150, 20), [111, 150 - 120]);
+        assert_eq!(view.rows_at(201), [121, 81]);
+        assert_eq!(view.nearest_change(160, true), 1);
+        for pos in 0..view.len {
+            let raw = patch.unified_position(pos);
+            assert_eq!(patch.split_position(raw), pos);
+        }
+        let removed = Patch::parse("@@ -1,2 +0,0 @@\n-a\n-b".into(), false);
+        assert_eq!(removed.split_position(0), 0);
+        assert!(removed.split.rows[1].is_empty());
+    }
+
+    #[test]
     fn untracked_source_is_never_parsed_as_a_patch() {
         let patch = Patch::parse("@@ -1 +1 @@\n+literal\n-text".into(), true);
-        assert!(patch.hunks.is_empty());
+        assert!(patch.split.changes.is_empty());
         assert_eq!(patch.lines[1].text, "+literal");
         assert_eq!(patch.lines[2].new, Some(3));
     }
@@ -299,19 +436,21 @@ mod tests {
     }
 
     #[test]
-    fn inserts_a_gap_before_the_matching_statement_on_either_side() {
+    fn highlights_matched_words_without_inserting_alignment_rows() {
         let add = Patch::parse(
             "@@ -1 +1,2 @@\n-let retries = 1;\n+// retry transient failures\n+let retries = 3;"
                 .into(),
             false,
         );
-        assert_eq!(add.pairs[1..], [[None, Some(2)], [Some(1), Some(3)]]);
+        assert_eq!(add.split.rows[0], [Row::Code(1)]);
+        assert_eq!(add.split.rows[1], [Row::Code(2), Row::Code(3)]);
         assert_eq!(add.lines[3].marks, vec![14..15]);
         let del = Patch::parse(
             "@@ -1,2 +1 @@\n-# removed comment\n-call(old_value)\n+call(new_value)".into(),
             false,
         );
-        assert_eq!(del.pairs[1..], [[Some(1), None], [Some(2), Some(3)]]);
+        assert_eq!(del.split.rows[1], [Row::Code(3)]);
+        assert!(!del.lines[2].marks.is_empty());
     }
 
     #[test]
