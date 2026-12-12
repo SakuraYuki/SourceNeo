@@ -55,7 +55,7 @@ npm run desktop:build -- --bundles app   # macOS
 npm run desktop:build -- --bundles nsis  # Windows
 ```
 
-打包脚本先执行锁定依赖的 Cargo release 构建，再用 CLI 的 `bundle --no-binary-patching` 封装产物。macOS 默认使用本地临时签名，最低系统版本为 13.0。Windows 安装程序跳过 WebView2 安装。输出目录为 `src-tauri/target/release/bundle/`。
+打包脚本先执行锁定依赖的 Cargo release 构建，再用 CLI 的 `bundle --no-binary-patching` 封装产物。macOS 默认使用本地临时签名，最低系统版本为 13.0。Windows 打包时静态链接 MSVC 运行库，安装程序跳过 WebView2 安装。输出目录为 `src-tauri/target/release/bundle/`。
 
 [默认构建工作流](../.github/workflows/build.yml) 在两套系统上检查、测试并生成附件。正式证书签名和公证由[独立工作流](release-signing.md)手动触发。两套工作流都不会自动发布 GitHub Release。
 
