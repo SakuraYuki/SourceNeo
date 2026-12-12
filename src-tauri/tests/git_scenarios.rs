@@ -2633,3 +2633,61 @@ fn expanding_a_commit_shows_unchanged_lines_without_changing_the_cached_patch() 
     );
     assert!(f.service.commit_diff(path, &head, "absent", true).is_err());
 }
+
+#[test]
+fn patch_previews_share_four_context_lines_and_merge_only_single_line_gaps() {
+    let f = Fixture::new();
+    let path = f.a.to_str().unwrap();
+    let file = "file.txt";
+    g(&f.a, &["config", "diff.context", "0"]);
+    g(&f.a, &["config", "diff.interHunkContext", "100"]);
+    let text = (0..60).map(|i| format!("line {i}\n")).collect::<String>();
+    let base = commit(&f.a, file, &text);
+    let changed = text
+        .replace("line 10", "first")
+        .replace("line 20", "second")
+        .replace("line 31", "third");
+    fs::write(f.a.join(file), &changed).unwrap();
+    g(&f.a, &["add", file]);
+    let stash = g(&f.a, &["stash", "create"]);
+    g(&f.a, &["stash", "store", "-m", "preview", &stash]);
+    let check = |patch: String, expanded: bool| {
+        let headers: Vec<_> = patch.lines().filter(|s| s.starts_with("@@ ")).collect();
+        if expanded {
+            assert_eq!(headers, ["@@ -1,60 +1,60 @@"]);
+            assert!(patch.contains(" line 59"));
+        } else {
+            assert_eq!(headers.len(), 2);
+            assert!(headers[0].starts_with("@@ -7,19 +7,19 @@"));
+            assert!(headers[1].starts_with("@@ -28,9 +28,9 @@"));
+            assert!(!patch.contains(" line 59"));
+        }
+    };
+    for expanded in [false, true] {
+        check(
+            f.service
+                .working_patch(path, file, "staged", expanded)
+                .unwrap(),
+            expanded,
+        );
+        check(
+            f.service
+                .stash_patch_at(path, "stash@{0}", file, Some(&stash), expanded)
+                .unwrap(),
+            expanded,
+        );
+    }
+    let head = commit(&f.a, file, &changed);
+    for expanded in [false, true] {
+        check(
+            f.service.commit_diff(path, &head, file, expanded).unwrap(),
+            expanded,
+        );
+        check(
+            f.service
+                .compare_patch(path, &head, &base, file, expanded)
+                .unwrap(),
+            expanded,
+        );
+    }
+}

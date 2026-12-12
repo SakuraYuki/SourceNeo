@@ -41,6 +41,10 @@ impl WindowTest {
     }
 
     fn click(&mut self, label: &str) {
+        self.click_offset(label, 0.);
+    }
+
+    fn click_offset(&mut self, label: &str, offset: f32) {
         let target = self
             .context
             .accessibility()
@@ -52,7 +56,7 @@ impl WindowTest {
             .bounds()
             .unwrap();
         self.context.input.pointer = Some((
-            ((target.x0 + target.x1) * 0.5) as f32,
+            ((target.x0 + target.x1) * 0.5) as f32 + offset,
             ((target.y0 + target.y1) * 0.5) as f32,
         ));
         self.context.input.down = true;
@@ -116,11 +120,31 @@ impl WindowTest {
             );
         };
         git(&["init", "-b", "main"]);
-        let original="use std::time::Duration;\n\nconst LIMIT: usize = 100;\nconst TIMEOUT: u64 = 5;\n\nfn load_page(offset: usize) {\n    let limit = 20;\n    let count = offset + limit;\n    read_history(count);\n}\n";
+        let original = "\
+use std::time::Duration;
+
+const LIMIT: usize = 100;
+const TIMEOUT: u64 = 5;
+
+fn load_page(offset: usize) {
+    let limit = LIMIT;
+    let count = offset + limit;
+    let timeout = TIMEOUT;
+    read_history(count, timeout);
+}
+";
         fs::write(repo.join("history.rs"), original).unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "读取提交历史"]);
-        let content=original.replace("100;","200;").replace("= 5;","= 15;").replace("let limit = 20;\n    let count = offset + limit;\n    read_history(count);","let limit = LIMIT;\n    let timeout = Duration::from_secs(TIMEOUT);\n    read_page(offset, limit, timeout);");
+        let content = original
+            .replace("Duration;\n", "Duration;\nuse crate::git::read_page;\n")
+            .replace("100;", "200;")
+            .replace("= 5;", "= 15;")
+            .replace("    let count = offset + limit;\n", "")
+            .replace(
+                "read_history(count, timeout);",
+                "read_page(offset, limit, timeout);",
+            );
         fs::write(repo.join("history.rs"), content).unwrap();
         fs::write(
             repo.join("pagination.rs"),
@@ -169,6 +193,10 @@ fn real_git_history_opens_an_aligned_patch_and_closes_it() {
     d.click("按需加载历史");
     d.wait_for(|d| d.labels().iter().any(|l| l.contains("read_page(offset")));
     assert_eq!(d.app.feed.count(), 2);
+    d.click_offset("显示或隐藏文件列表", 90.);
+    d.context.input.push_key(Key::Escape);
+    d.frame();
+    assert!(d.app.viewer.is_some(), "第一次按 Esc 应只关掉提交详情");
     d.context.input.push_key(Key::Escape);
     d.frame();
     assert!(d.app.viewer.is_none());
@@ -307,6 +335,12 @@ fn render_desktop() {
     d.app.viewer = Some(viewer);
     d.frame();
     d.screenshot("diff");
+    d.click_offset("显示或隐藏文件列表", 90.);
+    d.screenshot("commit-info");
+    d.context.input.push_key(Key::Escape);
+    d.frame();
+    assert!(d.app.viewer.is_some());
+    d.context.input.pointer = None;
     d.app.prefs.split = false;
     d.frame();
     d.screenshot("unified");
@@ -395,6 +429,7 @@ fn viewing_a_file_then_switching_back_keeps_history_and_ignores_late_work() {
     d.click("pagination.rs");
     d.wait_for(|d| d.labels().iter().any(|l| l.contains("PAGE_SIZE")));
     d.click("history.rs");
+    d.wait_for(|d| d.labels().iter().any(|l| l == "展开未修改的代码"));
     d.click("展开未修改的代码");
     d.wait_for(|d| d.labels().iter().any(|l| l.contains("read_page(offset")));
     d.click("展开或还原差异视图");
@@ -473,6 +508,64 @@ fn switching_branches_from_another_tab_refreshes_the_history() {
     d.click("取消");
     assert_eq!(d.app.service.list().len(), 1);
     assert!(Path::new(&repo.path).join("history.rs").is_file());
+}
+
+#[test]
+fn working_diff_expands_just_the_clicked_gap_and_keeps_other_gaps_closed() {
+    let mut d = WindowTest::new(1190., 800.);
+    d.seed();
+    let path = Path::new(&d.app.selected);
+    let file = path.join("history.rs");
+    let before = (1..=55).map(|n| format!("line {n}\n")).collect::<String>();
+    fs::write(&file, &before).unwrap();
+    assert!(Command::new("git")
+        .current_dir(path)
+        .args([
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Demo",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "test folds",
+            "--",
+            "history.rs"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        &file,
+        before
+            .replace("line 6", "edit 6")
+            .replace("line 28", "edit 28"),
+    )
+    .unwrap();
+    d.click("改动");
+    let has = |d: &WindowTest, name: &str| d.labels().iter().any(|l| l == name);
+    d.wait_for(|d| has(d, "展开 13 行未修改的代码"));
+    assert!(has(&d, "展开 1 行未修改的代码"));
+    assert!(!has(&d, "line 16"));
+    d.click("展开 13 行");
+    d.wait_for(|d| has(d, "line 16"));
+    assert!(has(&d, "展开 1 行未修改的代码"));
+    assert!(!has(&d, "line 1"));
+    d.click("折叠 13 行");
+    assert!(!has(&d, "line 16"));
+    d.click("展开 1 行");
+    assert!(has(&d, "line 1"));
+    d.click("折叠 1 行");
+    assert!(!has(&d, "line 1"));
+    d.click("展开未修改的代码");
+    d.click("下一处改动");
+    d.wait_for(|d| has(d, "edit 28"));
+    d.click("上一处改动");
+    d.wait_for(|d| has(d, "edit 6"));
+    d.click("折叠未修改的代码");
+    d.wait_for(|d| has(d, "展开 13 行未修改的代码"));
+    assert!(!has(&d, "line 16"));
 }
 
 #[test]
