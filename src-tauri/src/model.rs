@@ -101,6 +101,15 @@ pub struct Branch {
     pub name: String,
     pub remote: bool,
     pub current: bool,
+    pub target: Option<RemoteBranch>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteBranch {
+    pub remote: String,
+    pub branch: String,
+    pub oid: String,
+    #[serde(skip)]
+    pub(crate) endpoint: u64,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

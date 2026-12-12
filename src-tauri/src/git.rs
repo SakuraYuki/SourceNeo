@@ -658,22 +658,123 @@ pub fn history(repo: &Repo, limit: usize, all_branches: bool) -> Result<History>
     })
 }
 
+fn remote_fetch_specs(path: &Path) -> Result<HashMap<String, Vec<String>>> {
+    // One config read, including worktree and includeIf settings. A remote
+    // without a fetch refspec still owns its usual refs/remotes/<name>/ path.
+    let config = run(path, &["config", "--null", "--list"])?;
+    let mut remotes = HashMap::<String, Vec<String>>::new();
+    for record in config.split_terminator('\0') {
+        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+        if let Some((name, key)) = key.strip_prefix("remote.").and_then(|k| k.rsplit_once('.')) {
+            let specs = remotes.entry(name.to_owned()).or_default();
+            if key == "fetch" {
+                specs.push(value.to_owned());
+            }
+        }
+    }
+    Ok(remotes)
+}
+
+fn branch_endpoint(path: &Path, remote: &str) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    // A named push can fan out to multiple servers. Never delete from a
+    // server other than the one that supplied the tracking branch.
+    let fetch = run(path, &["remote", "get-url", "--", remote]).ok()?;
+    let push = run(
+        path,
+        &["remote", "get-url", "--push", "--all", "--", remote],
+    )
+    .ok()?;
+    if push.lines().count() != 1 || fetch != push || push.contains('\u{fffd}') {
+        return None;
+    }
+    // Detect a changed URL at confirmation without retaining credentials.
+    let mut hasher = DefaultHasher::new();
+    push.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+fn map_ref(pattern: &str, replacement: &str, reference: &str) -> Option<String> {
+    if let Some((prefix, suffix)) = pattern.split_once('*') {
+        let part = reference.strip_prefix(prefix)?.strip_suffix(suffix)?;
+        Some(replacement.replace('*', part))
+    } else {
+        (reference == pattern).then(|| replacement.to_owned())
+    }
+}
+
+fn remote_branch(
+    reference: &str,
+    oid: &str,
+    remotes: &HashMap<String, Vec<String>>,
+    endpoints: &HashMap<&str, u64>,
+) -> Option<RemoteBranch> {
+    if reference.contains('\u{fffd}') {
+        return None;
+    }
+    let mut target = None;
+    for (remote, specs) in remotes {
+        let maps = specs
+            .iter()
+            .filter_map(|spec| spec.trim_start_matches('+').split_once(':'));
+        for (src, dst) in maps.clone() {
+            let Some(source) = map_ref(dst, src, reference) else {
+                continue;
+            };
+            let branch = source.strip_prefix("refs/heads/")?;
+            // A named push also changes local refs via remote.*.fetch. Reject
+            // aliases that could delete a different tracking ref, head or tag.
+            if branch == "HEAD"
+                || specs.iter().any(|s| {
+                    s.strip_prefix('^')
+                        .is_some_and(|p| map_ref(p, "", &source).is_some())
+                })
+                || maps
+                    .clone()
+                    .any(|(from, to)| map_ref(from, to, &source).is_some_and(|r| r != reference))
+            {
+                return None;
+            }
+            let candidate = RemoteBranch {
+                remote: remote.clone(),
+                branch: branch.to_owned(),
+                oid: oid.to_owned(),
+                endpoint: *endpoints.get(remote.as_str())?,
+            };
+            if target
+                .as_ref()
+                .is_some_and(|existing| existing != &candidate)
+            {
+                return None;
+            }
+            target = Some(candidate);
+        }
+    }
+    target
+}
+
 pub fn branches(repo: &Repo) -> Result<Vec<Branch>> {
+    let path = Path::new(&repo.path);
     let raw = run(
-        Path::new(&repo.path),
+        path,
         &[
             "for-each-ref",
             "--sort=refname",
-            "--format=%(refname)%00%(symref)%00%(HEAD)",
+            "--format=%(refname)%00%(symref)%00%(HEAD)%00%(objectname)",
             "refs/heads/",
             "refs/remotes/",
         ],
     )?;
+    let remotes = remote_fetch_specs(path)?;
+    let endpoints = remotes
+        .keys()
+        .filter_map(|r| branch_endpoint(path, r).map(|id| (r.as_str(), id)))
+        .collect();
     Ok(raw
         .lines()
         .filter_map(|line| {
             let fields: Vec<_> = line.split('\0').collect();
-            if fields.len() != 3 || !fields[1].is_empty() {
+            if fields.len() != 4 || !fields[1].is_empty() {
                 return None;
             }
             let remote = fields[0].starts_with("refs/remotes/");
@@ -688,9 +789,69 @@ pub fn branches(repo: &Repo) -> Result<Vec<Branch>> {
                     .into(),
                 remote,
                 current: fields[2] == "*",
+                target: if remote {
+                    remote_branch(fields[0], fields[3], &remotes, &endpoints)
+                } else {
+                    None
+                },
             })
         })
         .collect())
+}
+
+pub fn delete_remote_branch(
+    repo: &Repo,
+    target: &RemoteBranch,
+    network: &crate::network::NetworkSettings,
+) -> Result<()> {
+    if !branches(repo)?
+        .iter()
+        .any(|b| b.target.as_ref() == Some(target))
+    {
+        return Err(GitError::new(
+            "changed",
+            "远端配置或分支已变化，请重新抓取后确认",
+        ));
+    }
+    let name = format!("refs/heads/{}", target.branch);
+    let path = Path::new(&repo.path);
+    run(path, &["check-ref-format", &name])?;
+    run_network(
+        path,
+        &[
+            "-c",
+            "push.followTags=false",
+            "-c",
+            &format!("remote.{}.mirror=false", target.remote),
+            "push",
+            "--recurse-submodules=no",
+            &format!("--force-with-lease={name}:{}", target.oid),
+            "--",
+            &target.remote,
+            &format!(":{name}"),
+        ],
+        network,
+    )
+    .map(|_| ())
+    .map_err(|e| {
+        let text = e.message.to_lowercase();
+        let hint = if text.contains("stale info")
+            || text.contains("remote ref does not exist")
+            || text.contains("cannot lock ref")
+        {
+            "远端分支已更新或已被删除，请重新抓取后确认"
+        } else if e.kind == "auth" || text.contains("403") || text.contains("permission") {
+            "删除失败，请检查登录状态和远端仓库的写入权限"
+        } else if text.contains("rejected")
+            || text.contains("protected")
+            || text.contains("prohibited")
+        {
+            "远端拒绝删除，请检查分支保护规则和删除权限"
+        } else {
+            "无法确认远端分支是否已删除，请重新抓取后检查"
+        };
+        GitError::new(&e.kind, format!("{hint}\n{}", e.message))
+    })
 }
 
 pub fn delete_branch(repo: &Repo, name: &str, force: bool) -> Result<()> {
@@ -1508,10 +1669,72 @@ mod preview_safety_tests {
 }
 
 pub fn fetch_only(repo: &Repo, selected: Option<&str>) -> Result<()> {
-    match fetch_with_network(repo, selected, &crate::network::NetworkSettings::default())? {
+    match fetch_with_network(
+        repo,
+        selected,
+        &crate::network::NetworkSettings::default(),
+        None,
+    )? {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+// A refspec has at most one wildcard. Two wildcard destinations can share
+// refs only when their literal prefixes and suffixes are compatible.
+fn tracking_maps_overlap(left: &str, right: &str) -> bool {
+    match (left.split_once('*'), right.split_once('*')) {
+        (_, None) => map_ref(left, "", right).is_some(),
+        (None, _) => map_ref(right, "", left).is_some(),
+        (Some((a, b)), Some((c, d))) => {
+            (a.starts_with(c) || c.starts_with(a)) && (b.ends_with(d) || d.ends_with(b))
+        }
+    }
+}
+
+fn protect_other_remotes(
+    remote: &str,
+    specs: &HashMap<String, Vec<String>>,
+    mappings: &mut Vec<String>,
+) -> Result<()> {
+    let namespace = format!("refs/remotes/{remote}/");
+    let default = format!("{namespace}*");
+    for (other, rules) in specs {
+        if other == remote {
+            continue;
+        }
+        let other_namespace = format!("refs/remotes/{other}/");
+        let other_default = format!("{other_namespace}*");
+        // With remotes "origin" and "origin/team", the longer name owns
+        // origin/team/*. Exclude those refs from both updates and pruning.
+        if let Some(nested) = other_namespace.strip_prefix(&namespace) {
+            mappings.push(format!("^refs/heads/{nested}*"));
+        }
+        let custom = rules.iter().filter_map(|rule| {
+            let (_, dst) = rule.split_once(':')?;
+            (dst.starts_with("refs/remotes/") && dst != other_default).then_some(dst)
+        });
+        for reserved in std::iter::once(other_default.as_str()).chain(custom) {
+            for mapping in mappings.iter() {
+                let Some((_, dst)) = mapping.split_once(':') else {
+                    continue;
+                };
+                if reserved == other_default
+                    && (dst == default
+                        || (namespace.starts_with(&other_namespace) && dst.starts_with(&namespace)))
+                {
+                    continue;
+                }
+                if tracking_maps_overlap(dst, reserved) {
+                    return Err(GitError::new(
+                        "remote",
+                        format!("远端 {remote} 与 {other} 的跟踪路径重叠，已暂停抓取。请检查两个远端的 fetch 配置。"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // An outer error means branch fetching failed. An inner error means branches
@@ -1520,6 +1743,7 @@ pub fn fetch_with_network(
     repo: &Repo,
     selected: Option<&str>,
     network: &crate::network::NetworkSettings,
+    sync_upstream: Option<&str>,
 ) -> Result<Option<GitError>> {
     let path = Path::new(&repo.path);
     let remotes = fetch_remotes(repo)?;
@@ -1566,24 +1790,15 @@ pub fn fetch_with_network(
     // Never let configured mappings target local branches/tags. Preserve safe
     // custom tracking maps so @{upstream} cannot silently stay stale after fetch.
     let mut mappings = vec![format!("+refs/heads/*:refs/remotes/{remote}/*")];
-    let configured_maps = run(
-        path,
-        &[
-            "config",
-            "--null",
-            "--get-all",
-            &format!("remote.{remote}.fetch"),
-        ],
-    )
-    .unwrap_or_default();
-    for mapping in configured_maps.split_terminator('\0') {
-        if mappings.iter().any(|existing| existing == mapping) {
+    let specs = remote_fetch_specs(path)?;
+    for mapping in specs.get(remote).into_iter().flatten() {
+        if mappings.contains(mapping) {
             continue;
         }
         if let Some(source) = mapping.strip_prefix('^') {
             if source.starts_with("refs/") {
                 run(path, &["check-ref-format", "--refspec-pattern", source])?;
-                mappings.push(mapping.into());
+                mappings.push(mapping.clone());
             }
         } else if let Some((source, destination)) = mapping.trim_start_matches('+').split_once(':')
         {
@@ -1593,17 +1808,30 @@ pub fn fetch_with_network(
                     path,
                     &["check-ref-format", "--refspec-pattern", destination],
                 )?;
-                mappings.push(mapping.into());
+                mappings.push(mapping.clone());
             }
+        }
+    }
+    protect_other_remotes(remote, &specs, &mut mappings)?;
+    if let Some(upstream) = sync_upstream {
+        if mappings
+            .iter()
+            .filter_map(|s| s.strip_prefix('^'))
+            .any(|excluded| map_ref(excluded, "", upstream).is_some())
+        {
+            return Err(GitError::new(
+                "configuration",
+                format!(
+                    "本次抓取会跳过 {remote} 的 {upstream}，已暂停同步。请检查远端名称和抓取配置。"
+                ),
+            ));
         }
     }
     let mut args = vec![
         "-c",
-        "fetch.prune=false",
-        "-c",
         "fetch.pruneTags=false",
         "fetch",
-        "--no-prune",
+        "--prune",
         "--no-prune-tags",
         "--no-tags",
         "--no-recurse-submodules",

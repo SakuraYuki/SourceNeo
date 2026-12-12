@@ -160,6 +160,18 @@ fn load_page(offset: usize) {
         });
     }
 
+    fn remote_repo(&mut self) -> Repo {
+        self.seed();
+        let repo = self.app.selected_repo().unwrap().clone();
+        let bare = self._temp.path().join("upstream.git");
+        let path = bare.to_str().unwrap();
+        git_in(&repo, &["init", "--bare", "-b", "main", path]);
+        git_in(&repo, &["remote", "add", "origin", path]);
+        git_in(&repo, &["branch", "feature/demo"]);
+        git_in(&repo, &["push", "origin", "main", "feature/demo"]);
+        repo
+    }
+
     fn screenshot(&self, name: &str) {
         let frame = self.target.snapshot();
         let bytes: Vec<_> = frame
@@ -508,6 +520,130 @@ fn switching_branches_from_another_tab_refreshes_the_history() {
     d.click("取消");
     assert_eq!(d.app.service.list().len(), 1);
     assert!(Path::new(&repo.path).join("history.rs").is_file());
+}
+
+fn git_in(repo: &Repo, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(&repo.path)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn remote_branch_deletion_needs_confirmation_and_keeps_the_local_branch() {
+    let mut d = WindowTest::new(1060., 720.);
+    let repo = d.remote_repo();
+    let delete = "删除远端分支 origin/feature/demo";
+    let remote_head = || git_in(&repo, &["ls-remote", "origin", "refs/heads/feature/demo"]);
+    let deny_deletes = |value: &str| {
+        git_in(
+            &repo,
+            &[
+                "-C",
+                "../upstream.git",
+                "config",
+                "receive.denyDeletes",
+                value,
+            ],
+        );
+    };
+    let initial = remote_head();
+    assert!(!initial.is_empty());
+    d.app.branches(&repo);
+    d.wait_for(|d| !d.app.modal.pending);
+    d.click(delete);
+    let prompt = d
+        .context
+        .accessibility()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.value())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for text in [
+        "「origin」",
+        "「feature/demo」",
+        &repo.path,
+        short(&initial),
+    ] {
+        assert!(prompt.contains(text), "{prompt}");
+    }
+    d.click("取消");
+    d.wait_for(|d| !d.app.modal.pending);
+    assert_eq!(remote_head(), initial);
+
+    d.click(delete);
+    deny_deletes("true");
+    d.click("确认删除远端分支");
+    d.wait_for(|d| !d.app.modal.pending && d.app.busy.is_empty());
+    assert!(!d.app.modal.error.is_empty());
+    assert!(matches!(d.app.modal.dialog, Some(Dialog::Branches { .. })));
+    assert_eq!(remote_head(), initial);
+
+    deny_deletes("false");
+    d.click(delete);
+    d.click("确认删除远端分支");
+    d.wait_for(|d| !d.app.modal.pending && d.app.busy.is_empty());
+    assert!(d.app.modal.error.is_empty(), "{}", d.app.modal.error);
+    assert!(remote_head().is_empty());
+    assert!(d.labels().iter().any(|s| s == "删除本地分支 feature/demo"));
+    assert!(!d.labels().iter().any(|s| s == delete));
+}
+
+#[test]
+fn single_and_batch_fetch_refresh_an_open_branch_list_without_losing_input() {
+    let mut d = WindowTest::new(1060., 720.);
+    let repo = d.remote_repo();
+    for batch in [false, true] {
+        if batch {
+            git_in(&repo, &["push", "origin", "feature/demo"]);
+        }
+        git_in(
+            &repo,
+            &[
+                "-C",
+                "../upstream.git",
+                "update-ref",
+                "-d",
+                "refs/heads/feature/demo",
+            ],
+        );
+        d.app.branches(&repo);
+        d.wait_for(|d| !d.app.modal.pending);
+        let Some(Dialog::Branches {
+            list, search, name, ..
+        }) = &mut d.app.modal.dialog
+        else {
+            panic!()
+        };
+        assert!(list.iter().any(|b| b.name == "origin/feature/demo"));
+        *search = "feature".into();
+        *name = "my-draft".into();
+        d.app.remote(repo.path.clone(), true, None, batch);
+        d.wait_for(|d| d.app.busy.is_empty() && !d.app.modal.pending);
+        let Some(Dialog::Branches {
+            list, search, name, ..
+        }) = &d.app.modal.dialog
+        else {
+            panic!()
+        };
+        assert_eq!(search, "feature");
+        assert_eq!(name, "my-draft");
+        assert!(list.iter().any(|b| b.name == "feature/demo"));
+        assert!(!list.iter().any(|b| b.name == "origin/feature/demo"));
+    }
 }
 
 #[test]

@@ -368,6 +368,15 @@ impl Desktop {
                 } else {
                     app.notice(message);
                 }
+                if let Some(Dialog::Branches { repo, .. }) = &app.modal.dialog {
+                    if app
+                        .repos
+                        .iter()
+                        .any(|r| r.path == path && r.common_dir == repo.common_dir)
+                    {
+                        app.reload_branches(repo.path.clone());
+                    }
+                }
                 app.after_operation(&path);
             },
         );

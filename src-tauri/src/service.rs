@@ -476,6 +476,21 @@ impl Service {
             Ok(())
         })
     }
+    pub fn delete_remote_branch(&self, path: &str, target: &RemoteBranch) -> Result<()> {
+        self.with_repo(path, Access::Write, |repo| {
+            self.tracked(path, "删除远端分支", || {
+                git::check_locks(repo)?;
+                self.stage(path, "pushing");
+                git::delete_remote_branch(repo, target, &self.network_settings())?;
+                self.log(
+                    path,
+                    "success",
+                    format!("已删除远端分支 · {}/{}", target.remote, target.branch),
+                );
+                Ok(())
+            })
+        })
+    }
     pub fn repo_worktrees(&self, path: &str) -> Result<Vec<Worktree>> {
         self.with_repo(path, Access::ReadOnly, git::worktrees)
     }
@@ -596,7 +611,7 @@ impl Service {
                 git::check_locks(repo)?;
                 self.stage(path, "fetching");
                 let network = self.network_settings();
-                let tag_error = git::fetch_with_network(repo, remote, &network)?;
+                let tag_error = git::fetch_with_network(repo, remote, &network, None)?;
                 self.stage(path, "checking");
                 let mut saved = self.saved.lock().unwrap();
                 let old = saved.fetched.insert(repo.common_dir.clone(), now());
@@ -1125,7 +1140,7 @@ impl Service {
         .map(|oid| oid.trim().to_owned());
         self.stage(&repo.path, "fetching");
         self.log(&repo.path, "info", format!("获取远程更新 · {remote}"));
-        let tag_error = git::fetch_with_network(repo, Some(remote), &network)?;
+        let tag_error = git::fetch_with_network(repo, Some(remote), &network, Some(merge))?;
         {
             let mut saved = self.saved.lock().unwrap();
             saved.fetched.insert(repo.common_dir.clone(), now());

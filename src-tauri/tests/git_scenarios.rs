@@ -148,6 +148,7 @@ fn fetch_and_sync_refresh_safe_custom_tracking_maps_without_touching_local_branc
     );
     g(&f.b, &["branch", "excluded"]);
     g(&f.b, &["push", "origin", "excluded"]);
+    g(&f.a, &["update-ref", "refs/remotes/company/gone", "HEAD"]);
     let new_head = commit(&f.b, "remote-new", "remote change\n");
     g(&f.b, &["push"]);
     let before = g(&f.a, &["rev-parse", "HEAD"]);
@@ -158,12 +159,35 @@ fn fetch_and_sync_refresh_safe_custom_tracking_maps_without_touching_local_branc
         g(&f.a, &["rev-parse", "refs/remotes/company/main"]),
         new_head
     );
+    assert!(g(
+        &f.a,
+        &[
+            "for-each-ref",
+            "refs/remotes/company/excluded",
+            "refs/remotes/company/gone"
+        ]
+    )
+    .is_empty());
+    g(&f.b, &["push", "origin", "--delete", "excluded"]);
+    g(
+        &f.a,
+        &["update-ref", "refs/remotes/company/excluded", "HEAD"],
+    );
+    g(
+        &f.a,
+        &["update-ref", "refs/remotes/company/gone-on-sync", "HEAD"],
+    );
     assert_eq!(f.sync(&f.a).head, new_head);
     let branches = g(
         &f.a,
         &["for-each-ref", "--format=%(refname)", "refs/remotes/"],
     );
-    assert!(!branches.lines().any(|name| name.ends_with("/excluded")));
+    assert!(!branches.contains("/gone"));
+    assert!(!branches.contains("origin/excluded"));
+    assert_eq!(
+        g(&f.a, &["rev-parse", "refs/remotes/company/excluded"]),
+        before
+    );
 }
 
 #[test]
@@ -185,14 +209,14 @@ fn fetch_only_ignores_dangerous_refspecs_and_preserves_dirty_local_state() {
         ],
     );
     g(&f.a, &["config", "fetch.prune", "true"]);
-    g(&f.a, &["update-ref", "refs/remotes/origin/keep", &head]);
+    g(&f.a, &["update-ref", "refs/remotes/origin/gone", &head]);
     let s = f.service.fetch(f.a.to_str().unwrap(), None).unwrap();
     assert!(s.last_fetched.is_some());
     assert_eq!(
         g(&f.a, &["rev-parse", "refs/remotes/origin/main"]),
         remote_head
     );
-    assert_eq!(g(&f.a, &["rev-parse", "refs/remotes/origin/keep"]), head);
+    assert!(g(&f.a, &["for-each-ref", "refs/remotes/origin/gone"]).is_empty());
     assert_eq!(g(&f.a, &["rev-parse", "HEAD"]), head);
     assert_eq!(fs::read(f.a.join(".git/index")).unwrap(), index);
     assert_eq!(
@@ -200,6 +224,7 @@ fn fetch_only_ignores_dangerous_refspecs_and_preserves_dirty_local_state() {
         "dirty worktree\n"
     );
     let old_time = s.last_fetched;
+    g(&f.a, &["update-ref", "refs/remotes/origin/keep", &head]);
     g(
         &f.a,
         &[
@@ -210,8 +235,123 @@ fn fetch_only_ignores_dangerous_refspecs_and_preserves_dirty_local_state() {
         ],
     );
     assert!(f.service.fetch(f.a.to_str().unwrap(), None).is_err());
+    assert_eq!(g(&f.a, &["rev-parse", "refs/remotes/origin/keep"]), head);
     assert_eq!(f.status(&f.a).last_fetched, old_time);
     assert!(f.service.fetch(f.b.to_str().unwrap(), None).is_ok());
+}
+
+#[test]
+fn fetch_prunes_only_the_selected_remote_including_nested_remote_names() {
+    let f = Fixture::new();
+    let path = f.a.to_str().unwrap();
+    let head = g(&f.a, &["rev-parse", "HEAD"]);
+    g(&f.a, &["branch", "codex/retired"]);
+    g(&f.a, &["push", "origin", "codex/retired"]);
+    g(&f.a, &["tag", "codex/retired"]);
+    g(
+        &f.a,
+        &[
+            "config",
+            "remote.origin/team.url",
+            f.remote.to_str().unwrap(),
+        ],
+    );
+    g(
+        &f.a,
+        &[
+            "config",
+            "remote.origin/team.fetch",
+            "+refs/heads/*:refs/remotes/origin/team/*",
+        ],
+    );
+    g(&f.a, &["fetch", "origin/team"]);
+    g(&f.b, &["push", "origin", "--delete", "codex/retired"]);
+    g(&f.a, &["config", "remote.origin.prune", "false"]);
+    g(&f.a, &["config", "remote.origin.pruneTags", "true"]);
+
+    f.service.fetch(path, Some("origin")).unwrap();
+    let removed = "refs/remotes/origin/codex/retired";
+    let nested = "refs/remotes/origin/team/codex/retired";
+    assert!(g(&f.a, &["for-each-ref", removed]).is_empty());
+    for preserved in [
+        nested,
+        "refs/heads/codex/retired",
+        "refs/tags/codex/retired",
+    ] {
+        assert_eq!(g(&f.a, &["rev-parse", preserved]), head);
+    }
+    f.service.fetch(path, Some("origin/team")).unwrap();
+    assert!(g(&f.a, &["for-each-ref", nested]).is_empty());
+    assert_eq!(g(&f.a, &["rev-parse", "refs/remotes/origin/main"]), head);
+}
+
+#[test]
+fn sync_does_not_resurrect_a_deleted_upstream_or_push_to_an_excluded_one() {
+    let f = Fixture::new();
+    g(&f.a, &["switch", "-c", "topic"]);
+    g(&f.a, &["push", "-u", "origin", "topic"]);
+    g(&f.b, &["push", "origin", "--delete", "topic"]);
+    let tip = commit(&f.a, "local-change", "keep local\n");
+    g(
+        &f.a,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "^refs/heads/topic",
+        ],
+    );
+    let path = f.a.to_str().unwrap();
+    let err = f.service.sync(path).unwrap_err();
+    assert_eq!(err.kind, "configuration");
+    assert!(g(&f.remote, &["for-each-ref", "refs/heads/topic"]).is_empty());
+    g(
+        &f.a,
+        &["config", "--unset", "remote.origin.fetch", "topic$"],
+    );
+    let status = f.service.sync(path).unwrap();
+    assert_eq!(status.kind, StatusKind::Attention);
+    assert_eq!(status.head, tip);
+    assert!(g(&f.a, &["for-each-ref", "refs/remotes/origin/topic"]).is_empty());
+    assert!(g(&f.remote, &["for-each-ref", "refs/heads/topic"]).is_empty());
+}
+
+#[test]
+fn fetch_refuses_overlapping_custom_tracking_maps_before_pruning() {
+    let f = Fixture::new();
+    g(
+        &f.a,
+        &["remote", "add", "other", f.remote.to_str().unwrap()],
+    );
+    g(
+        &f.a,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/company/*",
+        ],
+    );
+    g(
+        &f.a,
+        &[
+            "config",
+            "--add",
+            "remote.other.fetch",
+            "+refs/heads/main:refs/remotes/company/keep",
+        ],
+    );
+    g(&f.a, &["update-ref", "refs/remotes/company/keep", "HEAD"]);
+    let error = f
+        .service
+        .fetch(f.a.to_str().unwrap(), Some("origin"))
+        .unwrap_err();
+    assert_eq!(error.kind, "remote");
+    assert!(error.message.contains("other"));
+    assert_eq!(
+        g(&f.a, &["rev-parse", "refs/remotes/company/keep"]),
+        g(&f.a, &["rev-parse", "HEAD"])
+    );
 }
 
 #[test]

@@ -12,6 +12,7 @@ pub struct Modal {
     pub dialog: Option<Dialog>,
     pub pending: bool,
     pub error: String,
+    branch_read: Arc<()>,
 }
 impl Modal {
     pub fn close(&mut self) {
@@ -26,6 +27,12 @@ impl Modal {
 pub enum Confirm {
     RemoveRepo(Repo),
     Branch(Repo, String, bool),
+    RemoteBranch {
+        repo: Repo,
+        target: RemoteBranch,
+        search: String,
+        name: String,
+    },
     Worktree(String, Worktree, bool),
     Stash(String, StashEntry),
     Group(String),
@@ -46,6 +53,10 @@ impl Confirm {
             Self::Branch(repo, name, true) => format!(
                 "「{}」里的分支 {name} 还有未合并的提交。强制删除后，这些提交可能无法找回。",
                 repo.name
+            ),
+            Self::RemoteBranch { repo, target, .. } => format!(
+                "确定要删除远端「{}」上的分支「{}」吗？\n\n仓库路径　{}\n分支提交　{}\n\n这会影响所有协作者。本地分支会保留。",
+                target.remote, target.branch, repo.path, short(&target.oid)
             ),
             Self::Worktree(_, tree, false) => format!(
                 "删除这个工作树和它的目录？\n\n{}\n\n分支会保留。",
@@ -217,6 +228,7 @@ impl Desktop {
                             let label = match action {
                                 Confirm::Stop => "停止排队",
                                 Confirm::RemoveRepo(_) => "移除",
+                                Confirm::RemoteBranch { .. } => "确认删除远端分支",
                                 Confirm::Worktree(_, _, true) | Confirm::Branch(_, _, true) => {
                                     "强制删除"
                                 }
@@ -275,7 +287,11 @@ impl Desktop {
         }
         if self.modal.id == id {
             if ui.dialog_dismissed(key) && !self.modal.pending {
-                self.modal.close();
+                if let Dialog::Confirm(action @ Confirm::RemoteBranch { .. }) = &dialog {
+                    self.dismiss_confirm(action);
+                } else {
+                    self.modal.close();
+                }
             } else {
                 self.modal.dialog = Some(dialog);
             }
@@ -286,29 +302,35 @@ impl Desktop {
     }
 
     pub fn branches(&mut self, repo: &Repo) {
+        self.open_branches(repo, String::new(), String::new());
+    }
+
+    fn open_branches(&mut self, repo: &Repo, search: String, name: String) {
         self.open(Dialog::Branches {
             repo: repo.clone(),
             list: vec![],
-            search: String::new(),
-            name: String::new(),
+            search,
+            name,
         });
-        let id = self.modal.id;
-        let path = repo.path.clone();
+        self.reload_branches(repo.path.clone());
+    }
+
+    pub(super) fn reload_branches(&mut self, path: String) {
         self.modal.pending = true;
-        self.jobs.run(
+        self.modal.error.clear();
+        self.jobs.read_latest(
+            &mut self.modal.branch_read,
             move |s| s.branches(&path),
-            move |app, r| {
-                if app.modal.id != id {
-                    return;
-                }
+            |app, r| {
                 app.modal.pending = false;
-                match r {
-                    Ok(result) => {
-                        if let Some(Dialog::Branches { list, .. }) = &mut app.modal.dialog {
-                            *list = result;
+                if let Some(Dialog::Branches { list, .. }) = &mut app.modal.dialog {
+                    match r {
+                        Ok(result) => *list = result,
+                        Err(e) => {
+                            list.clear();
+                            app.modal.error = e.message;
                         }
                     }
-                    Err(e) => app.modal_error(id, e),
                 }
             },
         );
@@ -366,6 +388,11 @@ impl Desktop {
             Confirm::Stop => self.open(Dialog::Batch),
             Confirm::Group(_) => self.open(Dialog::groups()),
             Confirm::Branch(repo, ..) => self.branches(repo),
+            Confirm::RemoteBranch {
+                repo, search, name, ..
+            } => {
+                self.open_branches(repo, search.clone(), name.clone());
+            }
             _ => self.modal.close(),
         }
     }
@@ -386,7 +413,9 @@ impl Desktop {
                 });
                 return;
             }
-            Confirm::Branch(r, ..) | Confirm::RemoveRepo(r) => r.path.clone(),
+            Confirm::Branch(r, ..)
+            | Confirm::RemoteBranch { repo: r, .. }
+            | Confirm::RemoveRepo(r) => r.path.clone(),
             Confirm::Worktree(p, ..) | Confirm::Stash(p, ..) => p.clone(),
         };
         if !self.busy.insert(path.clone()) {
@@ -399,6 +428,9 @@ impl Desktop {
         self.jobs.run(
             move |s| match task {
                 Confirm::Branch(r, name, force) => s.delete_branch(&r.path, &name, force),
+                Confirm::RemoteBranch { repo, target, .. } => {
+                    s.delete_remote_branch(&repo.path, &target)
+                }
                 Confirm::RemoveRepo(r) => s.remove(&r.path),
                 Confirm::Worktree(p, tree, force) => s.remove_worktree(&p, &tree.path, force),
                 Confirm::Stash(p, e) => s.drop_stash(&p, &e.reference, &e.hash),
@@ -416,11 +448,19 @@ impl Desktop {
                         }
                         app.update_repos(None);
                         app.after_operation(&path);
-                        app.notice("操作完成");
+                        if let Confirm::RemoteBranch { target, .. } = &action {
+                            app.notice(format!(
+                                "已删除远端分支 {}/{}",
+                                target.remote, target.branch
+                            ));
+                        } else {
+                            app.notice("操作完成");
+                        }
                     }
                     Err(e) => {
                         if app.modal.id == id {
                             match action {
+                                Confirm::RemoteBranch { .. } => app.dismiss_confirm(&action),
                                 Confirm::Branch(repo, name, false) if e.kind == "unmerged" => {
                                     app.confirm(Confirm::Branch(repo, name, true))
                                 }
@@ -451,7 +491,7 @@ impl Desktop {
         name: &mut String,
     ) {
         let t = ui.theme();
-        let pending = self.modal.pending;
+        let pending = self.modal.pending || self.operation_pending(&repo.path);
         let mut switch = None;
         ui.row().w_fill().gap(6).children(|ui| {
             ui.text_input(search)
@@ -460,7 +500,7 @@ impl Desktop {
                 .placeholder("搜索本地和远程分支")
                 .clearable();
             if icon(ui, IconName::Refresh, "重新加载分支") && !pending {
-                self.branches(repo);
+                self.reload_branches(repo.path.clone());
             }
         });
         let query = search.to_lowercase();
@@ -504,17 +544,40 @@ impl Desktop {
                             {
                                 switch = Some((b.reference.clone(), false));
                             }
-                            if !b.remote
-                                && ui
-                                    .button("删除分支")
-                                    .icon(IconName::Trash)
-                                    .icon_only()
-                                    .ghost()
-                                    .tooltip("删除本地分支")
-                                    .disabled(pending)
-                                    .clicked()
+                            let label = if b.remote {
+                                "删除远端分支"
+                            } else {
+                                "删除本地分支"
+                            };
+                            let unresolved = b.remote && b.target.is_none();
+                            if ui
+                                .button(label)
+                                .aria_label(format_args!("{label} {}", b.name))
+                                .icon(IconName::Trash)
+                                .icon_only()
+                                .ghost()
+                                .tooltip(if unresolved {
+                                    "无法确定对应的远端分支"
+                                } else {
+                                    label
+                                })
+                                .disabled(pending || unresolved)
+                                .clicked()
                             {
-                                self.confirm(Confirm::Branch(repo.clone(), b.name.clone(), false));
+                                if !b.remote {
+                                    self.confirm(Confirm::Branch(
+                                        repo.clone(),
+                                        b.name.clone(),
+                                        false,
+                                    ));
+                                } else if let Some(target) = &b.target {
+                                    self.confirm(Confirm::RemoteBranch {
+                                        repo: repo.clone(),
+                                        target: target.clone(),
+                                        search: search.clone(),
+                                        name: name.clone(),
+                                    });
+                                }
                             }
                         }
                     });
@@ -526,7 +589,7 @@ impl Desktop {
             ui.text_input(name)
                 .w_fill()
                 .placeholder("新分支名称")
-                .disabled(pending);
+                .disabled(self.modal.pending && self.busy.contains(&repo.path));
             if ui
                 .button("创建并切换")
                 .disabled(pending || name.trim().is_empty())

@@ -1,6 +1,6 @@
 use sourceneo_lib::{
     acquisition,
-    model::{GroupEdit, HistoryQuery},
+    model::{GroupEdit, HistoryQuery, RemoteBranch, Repo},
     service::Service,
     tools::{self, ToolSettings},
 };
@@ -242,6 +242,208 @@ fn branch_deletion_protects_current_remote_and_unmerged_branches() {
         .logs()
         .iter()
         .any(|log| log.level == "success" && log.message.contains("merged")));
+}
+
+fn remote_branch_fixture(root: &Path) -> (Service, Repo, PathBuf, RemoteBranch) {
+    let local = repo(root, "local");
+    let remote = root.join("origin.git");
+    git(&local, &["branch", "feature/review"]);
+    git(&local, &["tag", "feature/review"]);
+    git(&local, &["clone", "--bare", ".", remote.to_str().unwrap()]);
+    git(
+        &local,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&local, &["fetch", "origin"]);
+    let service = Service::new(root.join("repositories.json")).unwrap();
+    let repo = service.add(local.to_str().unwrap()).unwrap();
+    let target = service
+        .branches(&repo.path)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.reference == "refs/remotes/origin/feature/review")
+        .unwrap()
+        .target
+        .unwrap();
+    assert_eq!(target.remote, "origin");
+    assert_eq!(target.branch, "feature/review");
+    assert_eq!(target.oid, git(&local, &["rev-parse", "HEAD"]));
+    (service, repo, remote, target)
+}
+
+#[test]
+fn remote_branch_deletion_only_removes_the_selected_branch_and_tracking_ref() {
+    let temp = TempDir::new().unwrap();
+    let (service, repo, remote, target) = remote_branch_fixture(temp.path());
+    let local = Path::new(&repo.path);
+    let other = temp.path().join("other.git");
+    git(local, &["clone", "--bare", ".", other.to_str().unwrap()]);
+    git(local, &["remote", "add", "other", other.to_str().unwrap()]);
+    git(local, &["fetch", "other"]);
+
+    service.delete_remote_branch(&repo.path, &target).unwrap();
+    assert!(git(&remote, &["branch", "--list", "feature/review"]).is_empty());
+    assert!(service
+        .branches(&repo.path)
+        .unwrap()
+        .iter()
+        .all(|b| b.reference != "refs/remotes/origin/feature/review"));
+    for (path, reference) in [
+        (local, "refs/heads/feature/review"),
+        (local, "refs/tags/feature/review"),
+        (local, "refs/remotes/other/feature/review"),
+        (other.as_path(), "refs/heads/feature/review"),
+        (remote.as_path(), "refs/tags/feature/review"),
+        (remote.as_path(), "refs/heads/main"),
+    ] {
+        assert_eq!(git(path, &["rev-parse", reference]), target.oid);
+    }
+}
+
+#[test]
+fn remote_branch_deletion_rechecks_the_remote_and_rejects_multiple_destinations() {
+    let temp = TempDir::new().unwrap();
+    let (service, repo, remote, target) = remote_branch_fixture(temp.path());
+    let local = Path::new(&repo.path);
+    let other = temp.path().join("other.git");
+    git(local, &["clone", "--bare", ".", other.to_str().unwrap()]);
+    git(
+        local,
+        &["remote", "set-url", "origin", other.to_str().unwrap()],
+    );
+    let err = service
+        .delete_remote_branch(&repo.path, &target)
+        .unwrap_err();
+    assert_eq!(err.kind, "changed");
+    git(
+        local,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "origin",
+            remote.to_str().unwrap(),
+        ],
+    );
+    let branch = service
+        .branches(&repo.path)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.name == "origin/feature/review")
+        .unwrap();
+    assert!(branch.target.is_none());
+    for server in [&remote, &other] {
+        assert_eq!(
+            git(server, &["rev-parse", "refs/heads/feature/review"]),
+            target.oid
+        );
+    }
+}
+
+#[test]
+fn remote_branch_deletion_requires_an_unambiguous_tracking_ref() {
+    let temp = TempDir::new().unwrap();
+    let (service, repo, remote, target) = remote_branch_fixture(temp.path());
+    let local = Path::new(&repo.path);
+    git(
+        local,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/heads/*",
+        ],
+    );
+    assert!(service.delete_remote_branch(&repo.path, &target).is_err());
+    assert_eq!(
+        git(local, &["rev-parse", "refs/heads/feature/review"]),
+        target.oid
+    );
+    git(
+        local,
+        &[
+            "config",
+            "--replace-all",
+            "remote.origin.fetch",
+            "+refs/heads/feature/*:refs/remotes/team/*",
+        ],
+    );
+    git(local, &["fetch", "origin"]);
+    let alias = service
+        .branches(&repo.path)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.name == "team/review")
+        .unwrap()
+        .target
+        .unwrap();
+    assert_eq!(alias.branch, "feature/review");
+    assert_eq!(alias.remote, "origin");
+    git(local, &["remote", "add", "team", remote.to_str().unwrap()]);
+    assert!(service.delete_remote_branch(&repo.path, &alias).is_err());
+    assert_eq!(
+        git(&remote, &["rev-parse", "refs/heads/feature/review"]),
+        target.oid
+    );
+}
+
+#[test]
+fn remote_branch_deletion_does_not_discard_a_commit_pushed_after_confirmation() {
+    let temp = TempDir::new().unwrap();
+    let (service, repo, remote, target) = remote_branch_fixture(temp.path());
+    // A different client advances the branch without updating our tracking ref.
+    let tip = git(
+        &remote,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            &target.oid,
+            "-m",
+            "new work",
+        ],
+    );
+    let reference = "refs/heads/feature/review";
+    git(&remote, &["update-ref", reference, &tip]);
+    let err = service
+        .delete_remote_branch(&repo.path, &target)
+        .unwrap_err();
+    assert!(
+        ["抓取", "刷新", "更新", "变化", "变更"]
+            .iter()
+            .any(|hint| err.message.contains(*hint)),
+        "{}",
+        err.message
+    );
+    assert_eq!(git(&remote, &["rev-parse", reference]), tip);
+}
+
+#[test]
+fn remote_branch_deletion_keeps_tracking_ref_when_server_rejects_it() {
+    let temp = TempDir::new().unwrap();
+    let (service, repo, remote, target) = remote_branch_fixture(temp.path());
+    git(&remote, &["config", "receive.denyDeletes", "true"]);
+    let err = service
+        .delete_remote_branch(&repo.path, &target)
+        .unwrap_err();
+    assert!(
+        ["拒绝", "保护", "权限", "禁止", "不允许"]
+            .iter()
+            .any(|hint| err.message.contains(*hint)),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        git(&remote, &["rev-parse", "refs/heads/feature/review"]),
+        target.oid
+    );
+    assert_eq!(
+        git(
+            Path::new(&repo.path),
+            &["rev-parse", "refs/remotes/origin/feature/review"]
+        ),
+        target.oid
+    );
 }
 
 #[test]
