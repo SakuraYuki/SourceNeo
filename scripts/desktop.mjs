@@ -17,6 +17,12 @@ if (process.platform === "darwin" && action === "bundle") {
   env.MACOSX_DEPLOYMENT_TARGET = "13.0";
   env.APPLE_SIGNING_IDENTITY ||= "-";
 }
+if (process.platform === "win32" && action === "bundle") {
+  // The NSIS package does not install the Visual C++ redistributable.
+  env.RUSTFLAGS = [env.RUSTFLAGS, "-Ctarget-feature=+crt-static"]
+    .filter(Boolean)
+    .join(" ");
+}
 
 function run(command, options) {
   const result = spawnSync(command, options, { stdio: "inherit", env });
