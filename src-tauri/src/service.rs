@@ -110,6 +110,9 @@ pub struct Service {
     gate: Gate,
     journal: crate::journal::Journal,
     snapshots: Mutex<VecDeque<crate::history::Snapshot>>,
+    // Only immutable commit contents may share a file list. Worktrees and
+    // stash indices can change between two clicks.
+    selected_commit: Mutex<Option<(String, Arc<CommitChanges>)>>,
     snapshot_id: AtomicU64,
     operations: Mutex<HashMap<String, ActiveOperation>>,
     clones: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -139,6 +142,7 @@ impl Service {
             },
             journal,
             snapshots: Mutex::new(VecDeque::new()),
+            selected_commit: Mutex::new(None),
             snapshot_id: AtomicU64::new(1),
             operations: Mutex::new(HashMap::new()),
             clones: Mutex::new(HashMap::new()),
@@ -475,6 +479,11 @@ impl Service {
     pub fn repo_worktrees(&self, path: &str) -> Result<Vec<Worktree>> {
         self.with_repo(path, Access::ReadOnly, git::worktrees)
     }
+    pub fn repo_tab_counts(&self, path: &str) -> Result<(usize, usize)> {
+        self.with_repo(path, Access::ReadOnly, |repo| {
+            Ok((git::worktrees(repo)?.len(), git::stashes(repo)?.len()))
+        })
+    }
     pub fn remove_worktree(&self, path: &str, worktree_path: &str, force: bool) -> Result<()> {
         self.with_repo(path, Access::Write, |repo| {
             git::check_locks(repo)?;
@@ -517,13 +526,30 @@ impl Service {
         self.with_repo(path, Access::ReadOnly, git::stashes)
     }
     pub fn stash_changes(&self, path: &str, reference: &str) -> Result<Vec<ChangedFile>> {
+        self.stash_changes_at(path, reference, None)
+    }
+    pub fn stash_changes_at(
+        &self,
+        path: &str,
+        reference: &str,
+        expected: Option<&str>,
+    ) -> Result<Vec<ChangedFile>> {
         self.with_repo(path, Access::ReadOnly, |repo| {
-            git::stash_changes(repo, reference)
+            git::stash_changes_at(repo, reference, expected)
         })
     }
     pub fn stash_diff(&self, path: &str, reference: &str, file: &str) -> Result<String> {
+        self.stash_diff_at(path, reference, file, None)
+    }
+    pub fn stash_diff_at(
+        &self,
+        path: &str,
+        reference: &str,
+        file: &str,
+        expected: Option<&str>,
+    ) -> Result<String> {
         self.with_repo(path, Access::ReadOnly, |repo| {
-            git::stash_diff(repo, reference, file)
+            git::stash_diff_at(repo, reference, file, expected)
         })
     }
     pub fn drop_stash(&self, path: &str, reference: &str, hash: &str) -> Result<()> {
@@ -588,12 +614,34 @@ impl Service {
     }
     pub fn commit_changes(&self, path: &str, hash: &str) -> Result<CommitChanges> {
         self.with_repo(path, Access::ReadOnly, |repo| {
-            git::commit_changes(repo, hash)
+            let changes = git::commit_changes(repo, hash)?;
+            *self.selected_commit.lock().unwrap() =
+                Some((path.to_owned(), Arc::new(changes.clone())));
+            Ok(changes)
         })
     }
     pub fn file_diff(&self, path: &str, hash: &str, file: &str) -> Result<String> {
+        self.commit_diff(path, hash, file, false)
+    }
+    pub fn commit_diff(
+        &self,
+        path: &str,
+        hash: &str,
+        file: &str,
+        expanded: bool,
+    ) -> Result<String> {
         self.with_repo(path, Access::ReadOnly, |repo| {
-            git::file_diff(repo, hash, file)
+            let cached = self
+                .selected_commit
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(root, changes)| root == path && changes.hash == hash)
+                .map(|(_, changes)| Arc::clone(changes));
+            match cached {
+                Some(changes) => git::commit_patch(repo, &changes, file, expanded),
+                None => git::commit_patch(repo, &git::commit_changes(repo, hash)?, file, expanded),
+            }
         })
     }
     pub fn switch_branch(&self, path: &str, reference: &str, create: bool) -> Result<RepoStatus> {
@@ -800,36 +848,41 @@ impl Service {
             }
             clones.insert(id.into(), cancel.clone());
         }
-        let result = (|| {
-            let target = crate::acquisition::clone_target(url, parent, name)?;
-            let path = target.to_string_lossy().into_owned();
-            let repo = {
-                let _permit = self.gate.enter_cancelable(&cancel)?;
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(GitError::new("cancelled", "已取消排队中的克隆"));
-                }
-                self.tracked(&path, "克隆", || {
-                    self.stage(&path, "cloning");
-                    crate::acquisition::clone_with_network(
-                        url,
-                        &target,
-                        &cancel,
-                        &self.network_settings(),
-                    )
-                })?
-            };
-            self.add(&repo.path).map_err(|e| {
-                GitError::new(
-                    &e.kind,
-                    format!(
-                        "克隆已成功，但加入列表失败：{}。仓库保留在 {}，可手动添加",
-                        e.message, repo.path
-                    ),
-                )
-            })
-        })();
+        let result = self.clone_cancellable(url, parent, name, &cancel);
         self.clones.lock().unwrap().remove(id);
         result
+    }
+
+    pub fn clone_cancellable(
+        &self,
+        url: &str,
+        parent: &str,
+        name: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Repo> {
+        let target = crate::acquisition::clone_target(url, parent, name)?;
+        let path = target.to_string_lossy().into_owned();
+        let repo = {
+            let _permit = self.gate.enter_cancelable(cancel)?;
+            self.tracked(&path, "克隆", || {
+                self.stage(&path, "cloning");
+                crate::acquisition::clone_with_network(
+                    url,
+                    &target,
+                    cancel,
+                    &self.network_settings(),
+                )
+            })?
+        };
+        self.add(&repo.path).map_err(|e| {
+            GitError::new(
+                &e.kind,
+                format!(
+                    "克隆已成功，但加入列表失败：{}。仓库保留在 {}，可手动添加",
+                    e.message, repo.path
+                ),
+            )
+        })
     }
     pub fn preview(&self, path: &str) -> Result<SyncPreview> {
         self.with_repo(path, Access::ReadOnly, |repo| {

@@ -61,11 +61,15 @@ fn classify(s: &str) -> &'static str {
         "git"
     }
 }
-fn read_capped(mut pipe: impl Read, first_record: bool) -> (Vec<u8>, bool) {
+fn read_capped(mut pipe: impl Read, first_record: bool) -> std::io::Result<(Vec<u8>, bool)> {
     let mut all = Vec::new();
     let mut truncated = false;
     let mut buf = [0u8; 8192];
-    while let Ok(n) = pipe.read(&mut buf) {
+    loop {
+        let n = match pipe.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            n => n?,
+        };
         if n == 0 {
             break;
         }
@@ -80,7 +84,7 @@ fn read_capped(mut pipe: impl Read, first_record: bool) -> (Vec<u8>, bool) {
             break;
         }
     }
-    (all, truncated)
+    Ok((all, truncated))
 }
 pub fn run(path: &Path, args: &[&str]) -> Result<String> {
     run_timeout(path, args, Duration::from_secs(90))
@@ -245,14 +249,7 @@ fn run_output(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setpgid(0, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        command.process_group(0);
     }
     #[cfg(windows)]
     {
@@ -274,38 +271,12 @@ fn run_output(
         let _ = err_tx.send(read_capped(err, false));
     });
     let start = Instant::now();
-    let mut status = None;
     let mut stdout = None;
     let mut stderr = None;
-    loop {
-        if status.is_none() {
-            status = child
-                .try_wait()
-                .map_err(|e| GitError::new("io", e.to_string()))?;
-        }
-        if stdout.is_none() {
-            stdout = out_rx.try_recv().ok();
-        }
-        if stderr.is_none() {
-            stderr = err_rx.try_recv().ok();
-        }
-        if first_record {
-            if let Some((bytes, false)) = &stdout {
-                if bytes.last() == Some(&0) {
-                    // This mode is restricted to the read-only ls-files query.
-                    // Stop as soon as a blocker is found; do not drain millions
-                    // of paths or treat the resulting broken pipe as an error.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(String::from_utf8_lossy(bytes).into_owned());
-                }
-            }
-        }
-        if status.is_some() && stdout.is_some() && stderr.is_some() {
-            break;
-        }
+    let status = loop {
         let cancelled = cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-        if cancelled || start.elapsed() > timeout {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if cancelled || remaining.is_zero() {
             #[cfg(unix)]
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -331,11 +302,54 @@ fn run_output(
                 },
             ));
         }
-        thread::sleep(Duration::from_millis(20));
-    }
-    let status = status.unwrap();
-    let (stdout, out_truncated) = stdout.unwrap();
-    let (stderr, err_truncated) = stderr.unwrap();
+        // Both pipes are drained concurrently. Wake on EOF instead of adding a
+        // polling interval to every Git command. Clone still needs cancellation.
+        let wait = if cancel.is_some() {
+            remaining.min(Duration::from_millis(20))
+        } else {
+            remaining
+        };
+        let (rx, slot) = if stdout.is_none() {
+            (&out_rx, &mut stdout)
+        } else if stderr.is_none() {
+            (&err_rx, &mut stderr)
+        } else {
+            // A child can close both descriptors and keep running.
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| GitError::new("io", e.to_string()))?
+            {
+                break status;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+            continue;
+        };
+        match rx.recv_timeout(wait) {
+            Ok(result) => *slot = Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GitError::new("io", "Git 输出读取线程已退出"));
+            }
+        }
+        if first_record {
+            if let Some(Ok((bytes, false))) = &stdout {
+                if bytes.last() == Some(&0) {
+                    // Read-only ls-files: stop at the first ignored path.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(String::from_utf8_lossy(bytes).into_owned());
+                }
+            }
+        }
+    };
+    let (stdout, out_truncated) = stdout
+        .unwrap()
+        .map_err(|e| GitError::new("io", e.to_string()))?;
+    let (stderr, err_truncated) = stderr
+        .unwrap()
+        .map_err(|e| GitError::new("io", e.to_string()))?;
     if out_truncated || err_truncated {
         return Err(GitError::new(
             "outputLimit",
@@ -1149,17 +1163,43 @@ fn stash_files(repo: &Repo, oid: &str) -> Result<Vec<ChangedFile>> {
     }
 }
 
-pub fn stash_changes(repo: &Repo, reference: &str) -> Result<Vec<ChangedFile>> {
+// Stash positions move as entries are added or dropped. Resolve once and
+// read that exact object, even if Git receives another stash during the preview.
+fn preview_stash(repo: &Repo, reference: &str, expected: Option<&str>) -> Result<String> {
     let oid = stash_oid(repo, &qualified_stash_ref(reference)?)?;
+    if expected.is_some_and(|hash| hash != oid) {
+        return Err(GitError::new("stash", "Stash 列表已变化，请刷新后重新选择"));
+    }
+    Ok(oid)
+}
+
+pub fn stash_changes(repo: &Repo, reference: &str) -> Result<Vec<ChangedFile>> {
+    stash_changes_at(repo, reference, None)
+}
+
+pub(crate) fn stash_changes_at(
+    repo: &Repo,
+    reference: &str,
+    expected: Option<&str>,
+) -> Result<Vec<ChangedFile>> {
+    let oid = preview_stash(repo, reference, expected)?;
     stash_files(repo, &oid)
 }
 
 pub fn stash_diff(repo: &Repo, reference: &str, path: &str) -> Result<String> {
-    let reference = qualified_stash_ref(reference)?;
+    stash_diff_at(repo, reference, path, None)
+}
+
+pub(crate) fn stash_diff_at(
+    repo: &Repo,
+    reference: &str,
+    path: &str,
+    expected: Option<&str>,
+) -> Result<String> {
+    let oid = preview_stash(repo, reference, expected)?;
     if path.is_empty() || path.contains('\0') {
         return Err(GitError::new("path", "请选择有效的 stash 文件路径"));
     }
-    let oid = stash_oid(repo, &reference)?;
     let files = stash_files(repo, &oid)?;
     let file = files
         .iter()
@@ -1189,7 +1229,15 @@ pub fn drop_stash(repo: &Repo, reference: &str, hash: &str) -> Result<()> {
 }
 
 pub fn file_diff(repo: &Repo, hash: &str, path: &str) -> Result<String> {
-    let changes = commit_changes(repo, hash)?;
+    commit_patch(repo, &commit_changes(repo, hash)?, path, false)
+}
+
+pub(crate) fn commit_patch(
+    repo: &Repo,
+    changes: &CommitChanges,
+    path: &str,
+    expanded: bool,
+) -> Result<String> {
     let file = changes
         .files
         .iter()
@@ -1199,11 +1247,15 @@ pub fn file_diff(repo: &Repo, hash: &str, path: &str) -> Result<String> {
     if let Some(old) = &file.old_path {
         paths.push(old);
     }
+    let mut options = vec!["--patch", "--src-prefix=a/", "--dst-prefix=b/"];
+    if expanded {
+        options.push("--unified=100000");
+    }
     tree_diff(
         repo,
         &changes.hash,
         changes.parent.as_deref(),
-        &["--patch", "--src-prefix=a/", "--dst-prefix=b/"],
+        &options,
         &paths,
     )
 }

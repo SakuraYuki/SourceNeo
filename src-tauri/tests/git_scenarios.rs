@@ -1720,6 +1720,23 @@ fn untracked_directories_count_individual_files() {
 }
 #[cfg(unix)]
 #[test]
+fn timeout_also_covers_a_command_which_closes_both_pipes_early() {
+    let temp = TempDir::new().unwrap();
+    let error = git::run_timeout(
+        temp.path(),
+        &[
+            "-c",
+            "alias.closed=!exec >/dev/null 2>&1; sleep 5",
+            "closed",
+        ],
+        std::time::Duration::from_millis(150),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, "timeout");
+}
+
+#[cfg(unix)]
+#[test]
 fn timeout_also_covers_pipes_held_by_a_hook_descendant() {
     let temp = TempDir::new().unwrap();
     let start = std::time::Instant::now();
@@ -2332,6 +2349,34 @@ fn failed_post_checkout_hook_reports_error_after_branch_has_changed() {
 }
 
 #[test]
+fn changing_commits_or_repositories_never_reuses_an_unrelated_file_list() {
+    let f = Fixture::new();
+    let a = f.a.to_str().unwrap();
+    let b = f.b.to_str().unwrap();
+    let old = g(&f.a, &["rev-parse", "HEAD"]);
+    let new = commit(&f.a, "added", "new content\n");
+    f.service.commit_changes(a, &new).unwrap();
+    assert!(f.service.file_diff(a, &new, "shared.txt").is_err());
+    assert!(f.service.file_diff(a, &old, "added").is_err());
+    assert!(f.service.file_diff(b, &new, "added").is_err());
+    assert!(f
+        .service
+        .file_diff(b, &old, "shared.txt")
+        .unwrap()
+        .contains("+base"));
+    assert!(f
+        .service
+        .file_diff(a, &new, "added")
+        .unwrap()
+        .contains("+new content"));
+    f.service.remove(a).unwrap();
+    assert_eq!(
+        f.service.file_diff(a, &new, "added").unwrap_err().kind,
+        "path"
+    );
+}
+
+#[test]
 fn commit_files_and_diffs_handle_root_rename_delete_binary_and_literal_paths() {
     let f = Fixture::new();
     let path = f.a.to_str().unwrap();
@@ -2563,4 +2608,28 @@ fn working_files_preserve_stage_state_renames_and_untracked_paths_without_writes
         "unstaged content\n"
     );
     assert_eq!(g(&f.a, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn expanding_a_commit_shows_unchanged_lines_without_changing_the_cached_patch() {
+    let f = Fixture::new();
+    let text = (0..60).map(|i| format!("line {i}\n")).collect::<String>();
+    commit(&f.a, "file.txt", &text);
+    commit(&f.a, "file.txt", &text.replace("line 30", "changed 30"));
+    let path = f.a.to_str().unwrap();
+    let head = g(&f.a, &["rev-parse", "HEAD"]);
+    f.service.commit_changes(path, &head).unwrap();
+    let normal = f.service.file_diff(path, &head, "file.txt").unwrap();
+    let full = f
+        .service
+        .commit_diff(path, &head, "file.txt", true)
+        .unwrap();
+    assert!(normal.contains("+changed 30"));
+    assert!(!normal.contains("line 59"));
+    assert!(full.contains("line 0") && full.contains("line 59"));
+    assert_eq!(
+        normal,
+        f.service.file_diff(path, &head, "file.txt").unwrap()
+    );
+    assert!(f.service.commit_diff(path, &head, "absent", true).is_err());
 }
