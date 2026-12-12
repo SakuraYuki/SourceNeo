@@ -435,6 +435,29 @@ fn stash_lists_and_previews_changes_and_rejects_stale_deletions() {
     assert_eq!(newest.message, "中文说明 token=[redacted]");
     assert!(newest.date.contains('T'));
     assert_eq!(entries[1].hash, first.hash);
+    assert_eq!(
+        service
+            .stash_changes_at(&repo.path, &first.reference, Some(&first.hash))
+            .unwrap_err()
+            .kind,
+        "stash"
+    );
+    assert_eq!(
+        service
+            .stash_diff_at(&repo.path, &first.reference, "file.txt", Some(&first.hash))
+            .unwrap_err()
+            .kind,
+        "stash"
+    );
+    assert!(service
+        .stash_diff_at(
+            &repo.path,
+            &newest.reference,
+            "file.txt",
+            Some(&newest.hash)
+        )
+        .unwrap()
+        .contains("+mixed modified"));
     let files = service
         .stash_changes(&repo.path, &newest.reference)
         .unwrap();

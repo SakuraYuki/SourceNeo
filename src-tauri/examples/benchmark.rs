@@ -112,5 +112,47 @@ fn main() {
             break;
         }
     }
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"platform": std::env::consts::OS, "repos": count, "commits": commits, "status_sweep_ms": sweeps, "legacy_history_ms": legacy_ms, "paged_history_ms": start.elapsed().as_millis(), "legacy_transferred_rows": cumulative_rows, "paged_transferred_rows": rows, "network": false})).unwrap());
+    let paged_ms = start.elapsed().as_millis();
+    let path = &repos[0].path;
+    let dir = Path::new(path);
+    let mut first_file = Vec::new();
+    let mut switch_files = Vec::new();
+    for round in 0..3 {
+        for file in 0..10 {
+            fs::write(
+                dir.join(format!("sample-{file}.txt")),
+                (0..500)
+                    .map(|n| format!("file {file} line {n} value {}\n", n + round))
+                    .collect::<String>(),
+            )
+            .unwrap();
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "benchmark diff"]);
+        let head = git(dir, &["rev-parse", "HEAD"]);
+        let start = Instant::now();
+        let changes = service.commit_changes(path, &head).unwrap();
+        assert_eq!(changes.files.len(), 10);
+        for (index, file) in changes.files.iter().enumerate() {
+            let switch = Instant::now();
+            let patch = service.file_diff(path, &head, &file.path).unwrap();
+            assert!(patch.contains("value"));
+            if index == 0 {
+                first_file.push(start.elapsed().as_micros());
+            } else {
+                switch_files.push(switch.elapsed().as_micros());
+            }
+        }
+    }
+    switch_files.sort_unstable();
+    let report = serde_json::json!({
+        "platform": std::env::consts::OS, "repos": count, "commits": commits,
+        "status_sweep_ms": sweeps, "legacy_history_ms": legacy_ms,
+        "paged_history_ms": paged_ms, "legacy_transferred_rows": cumulative_rows,
+        "paged_transferred_rows": rows, "network": false,
+        "changes_and_first_patch_us": first_file,
+        "switch_patch_median_us": switch_files[switch_files.len() / 2],
+        "switch_patch_p95_us": switch_files[switch_files.len() * 95 / 100],
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
 }
