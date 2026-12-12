@@ -96,6 +96,8 @@ fn history_filters_literal_paths_and_directory_fragments_across_branches() {
     assert_eq!(search(false, "中文 文件"), ["deep"]);
     assert_eq!(search(false, "src/hooks"), ["other", "brackets", "deep"]);
     assert_eq!(search(false, "name[x]"), ["brackets"]);
+    assert_eq!(search(false, "name["), ["brackets"]);
+    assert_eq!(search(false, "].txt"), ["brackets"]);
     #[cfg(unix)]
     assert_eq!(search(false, "star*?.txt"), ["literal"]);
     assert!(search(false, ":(exclude)README.md").is_empty());
