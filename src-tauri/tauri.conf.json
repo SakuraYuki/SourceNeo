@@ -3,32 +3,9 @@
   "productName": "SourceNeo",
   "version": "0.1.4",
   "identifier": "dev.sourceneo.desktop",
-  "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist"
-  },
-  "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "SourceNeo",
-        "visible": false,
-        "width": 1180,
-        "height": 820,
-        "minWidth": 760,
-        "minHeight": 580,
-        "resizable": true
-      }
-    ],
-    "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
-    }
-  },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["app", "nsis"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -37,12 +14,15 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "minimumSystemVersion": "11.0"
+      "minimumSystemVersion": "13.0"
     },
     "windows": {
       "nsis": {
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": true
+      },
+      "webviewInstallMode": {
+        "type": "skip"
       }
     }
   }

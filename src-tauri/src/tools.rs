@@ -4,7 +4,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolSettings {
     pub terminal: String,
     pub editor: String,
